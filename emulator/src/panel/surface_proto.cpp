@@ -7,9 +7,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -85,7 +87,52 @@ sock_t connect_surface_endpoint(const std::string& endpoint) {
       int one = 1;
       ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
                    reinterpret_cast<const char*>(&one), sizeof(one));
-      if (::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
+      // Non-blocking connect with 250 ms timeout so UI/stop() never stalls.
+      bool connected = false;
+#ifdef _WIN32
+      u_long nb = 1;
+      ::ioctlsocket(fd, FIONBIO, &nb);
+      int rc = ::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+      if (rc == 0) {
+        connected = true;
+      } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval ctv{0, 250000};
+        if (::select(0, nullptr, &wfds, nullptr, &ctv) > 0) {
+          int err = 0;
+          int len = sizeof(err);
+          if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                           reinterpret_cast<char*>(&err), &len) == 0 && err == 0) {
+            connected = true;
+          }
+        }
+      }
+      nb = 0;
+      ::ioctlsocket(fd, FIONBIO, &nb);
+#else
+      const int fl = ::fcntl(fd, F_GETFL, 0);
+      if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+      int rc = ::connect(fd, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen));
+      if (rc == 0) {
+        connected = true;
+      } else if (errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval ctv{0, 250000};
+        if (::select(fd + 1, nullptr, &wfds, nullptr, &ctv) > 0) {
+          int err = 0;
+          socklen_t len = sizeof(err);
+          if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+            connected = true;
+          }
+        }
+      }
+      if (fl >= 0) ::fcntl(fd, F_SETFL, fl);
+#endif
+      if (connected) {
         break;
       }
       close_sock(fd);
@@ -152,7 +199,7 @@ std::vector<Uart2Frame> Uart2FrameParser::feed(const std::uint8_t* data,
     if (esc_) {
       esc_ = false;
       if (b == 0xFFu) {
-        if (in_frame_) buf_.push_back(0xFEu);
+        if (in_frame_ && buf_.size() < 512) buf_.push_back(0xFEu);
       } else if (b & 0x80u) {
         last_board_id_ = static_cast<std::uint8_t>(b & 0x0Fu);
         in_frame_ = true;
@@ -160,12 +207,20 @@ std::vector<Uart2Frame> Uart2FrameParser::feed(const std::uint8_t* data,
         buf_.push_back(last_board_id_);
       } else {
         if (in_frame_ && buf_.size() >= 3) {
-          Uart2Frame f;
-          f.board_id = buf_[0];
-          f.cmd = buf_[1];
-          f.subcmd = buf_[2];
-          f.payload.assign(buf_.begin() + 3, buf_.end());
-          out.push_back(std::move(f));
+          const std::uint8_t brd = buf_[0];
+          const std::uint8_t cmd = buf_[1];
+          const std::uint8_t sub = buf_[2];
+          const std::size_t plen = buf_.size() - 3;
+          int acc = 0xFE - brd - cmd - sub - static_cast<int>(plen);
+          for (std::size_t k = 3; k < buf_.size(); ++k) acc -= buf_[k];
+          if (static_cast<std::uint8_t>(acc & 0x7F) == b) {
+            Uart2Frame f;
+            f.board_id = brd;
+            f.cmd = cmd;
+            f.subcmd = sub;
+            f.payload.assign(buf_.begin() + 3, buf_.end());
+            out.push_back(std::move(f));
+          }
         }
         in_frame_ = false;
         buf_.clear();
@@ -178,7 +233,8 @@ std::vector<Uart2Frame> Uart2FrameParser::feed(const std::uint8_t* data,
       buf_.push_back(last_board_id_);
       buf_.push_back(b);
     } else if (in_frame_) {
-      buf_.push_back(b);
+      if (buf_.size() < 512) buf_.push_back(b);
+      else { in_frame_ = false; buf_.clear(); }
     }
   }
   return out;
@@ -261,8 +317,6 @@ void SurfaceClient::stop() {
     sock_t s = from_fd(fd_);
     if (s != kBadSock) {
       shutdown_sock(s);
-      close_sock(s);
-      fd_ = -1;
     }
   }
   if (th_.joinable()) th_.join();
@@ -278,8 +332,12 @@ bool SurfaceClient::send_raw_frame(std::uint8_t board_id, std::uint8_t cmd,
                                    const std::uint8_t* payload,
                                    std::size_t len) {
   auto pkt = encode_uart2_frame(board_id, cmd, subcmd, payload, len);
-  std::lock_guard<std::mutex> lk(fd_mu_);
-  sock_t s = from_fd(fd_);
+  std::lock_guard<std::mutex> tlk(tx_mu_);
+  sock_t s = kBadSock;
+  {
+    std::lock_guard<std::mutex> lk(fd_mu_);
+    s = from_fd(fd_);
+  }
   if (s == kBadSock) return false;
   std::size_t sent = 0;
   while (sent < pkt.size()) {
@@ -287,7 +345,13 @@ bool SurfaceClient::send_raw_frame(std::uint8_t board_id, std::uint8_t cmd,
     int n = ::send(s, reinterpret_cast<const char*>(pkt.data() + sent),
                    static_cast<int>(pkt.size() - sent), 0);
 #else
-    ssize_t n = ::send(s, pkt.data() + sent, pkt.size() - sent, 0);
+    ssize_t n = ::send(s, pkt.data() + sent, pkt.size() - sent,
+#ifdef MSG_NOSIGNAL
+                       MSG_NOSIGNAL
+#else
+                       0
+#endif
+    );
 #endif
     if (n <= 0) return false;
     sent += static_cast<std::size_t>(n);
@@ -340,8 +404,7 @@ bool SurfaceClient::send_encoder(std::uint8_t board_id, std::uint8_t subcmd,
   return send_raw_frame(board_id, 'e', subcmd, &b, 1);
 }
 
-void SurfaceClient::apply_frame(const Uart2Frame& f) {
-  std::lock_guard<std::mutex> lk(state_mu_);
+void SurfaceClient::apply_frame_locked(const Uart2Frame& f) {
   state_.rx_frames++;
   switch (f.cmd) {
     case 'F': {
@@ -443,10 +506,10 @@ void SurfaceClient::apply_frame(const Uart2Frame& f) {
 }
 
 void SurfaceClient::run_loop() {
-  Uart2FrameParser parser;
   std::uint8_t buf[4096];
 
   while (!stop_.load()) {
+    Uart2FrameParser parser;
     sock_t fd = connect_surface_endpoint(sock_path_);
     if (fd == kBadSock) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -457,11 +520,18 @@ void SurfaceClient::run_loop() {
     DWORD tv_ms = 100;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
                  reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+    DWORD snd_ms = 200;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&snd_ms), sizeof(snd_ms));
 #else
     timeval tv{};
     tv.tv_sec = 0;
     tv.tv_usec = 100000;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    timeval stv{};
+    stv.tv_sec = 0;
+    stv.tv_usec = 200000;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 #endif
 
     {
@@ -480,12 +550,10 @@ void SurfaceClient::run_loop() {
       ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
 #endif
       if (n > 0) {
-        {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          state_.rx_bytes += static_cast<std::uint64_t>(n);
-        }
         auto frames = parser.feed(buf, static_cast<std::size_t>(n));
-        for (const auto& f : frames) apply_frame(f);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        state_.rx_bytes += static_cast<std::uint64_t>(n);
+        for (const auto& f : frames) apply_frame_locked(f);
       } else if (n == 0) {
         break;
       } else {
@@ -495,10 +563,11 @@ void SurfaceClient::run_loop() {
     }
 
     {
+      std::lock_guard<std::mutex> tlk(tx_mu_);
       std::lock_guard<std::mutex> lk(fd_mu_);
       if (from_fd(fd_) == fd) fd_ = -1;
+      close_sock(fd);
     }
-    close_sock(fd);
     {
       std::lock_guard<std::mutex> lk(state_mu_);
       state_.connected = false;

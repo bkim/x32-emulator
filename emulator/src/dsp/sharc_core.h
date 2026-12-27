@@ -52,6 +52,7 @@ struct SharcCore {
     std::vector<std::uint8_t> is_code; // address holds a 48-bit instruction word
     mutable std::vector<std::uint8_t> pm_page_valid;
     mutable std::vector<std::uint8_t> dm_page_aliased;
+    mutable std::uint64_t aliased_1k_mask[8] = {}; // 512-bit bitmap (1 bit/1024 DM words over [0x80000,0xFFFFF])
     mutable std::vector<DecodedInst> decode_cache;
 
     // Sparse external memory (banks above the 1M-word internal space) + flat SDRAM.
@@ -73,6 +74,9 @@ struct SharcCore {
 
     // PX bus-exchange register: PX2 = bits 63-32, PX1 = bits 31-0.
     std::uint64_t px = 0;
+    // ADSP-21371 Core Timer registers (ureg 0x6E = TPERIOD, 0x6F = TCOUNT).
+    std::uint32_t tperiod = 0;
+    std::uint32_t tcount = 0;
     std::uint32_t ustat[4] = {};
     std::uint32_t mode1 = 0;
     std::uint32_t mode2 = 0;
@@ -89,8 +93,33 @@ struct SharcCore {
     void swap_lanes();
     bool simd() const { return (mode1 >> 21) & 1; }
 
+    // Fixed-capacity inline stack for SHARC hardware stacks (PC stack = 30, loop = 6 on silicon).
+    template <typename T, std::size_t Cap>
+    struct SmallStack {
+        T data_[Cap]{};
+        std::size_t len_ = 0;
+        bool empty() const { return len_ == 0; }
+        std::size_t size() const { return len_; }
+        void clear() { len_ = 0; }
+        void resize(std::size_t n) { if (n < len_) len_ = n; }
+        T& back() { return data_[len_ - 1]; }
+        const T& back() const { return data_[len_ - 1]; }
+        T& operator[](std::size_t i) { return data_[i]; }
+        const T& operator[](std::size_t i) const { return data_[i]; }
+        void push_back(const T& v) {
+            if (__builtin_expect(len_ < Cap, 1)) data_[len_++] = v;
+        }
+        void pop_back() {
+            if (__builtin_expect(len_ > 0, 1)) --len_;
+        }
+        T* begin() { return data_; }
+        T* end() { return data_ + len_; }
+        const T* begin() const { return data_; }
+        const T* end() const { return data_ + len_; }
+    };
+
     std::uint32_t pc = 0;
-    std::vector<std::uint32_t> pcstack;
+    SmallStack<std::uint32_t, 128> pcstack;
     struct Loop {
         std::uint32_t start = 0;
         std::uint32_t end = 0;
@@ -102,13 +131,13 @@ struct SharcCore {
         unsigned slots = 0;
         std::uint32_t target = 0;
     };
-    std::vector<DelayCtx> delay_stack;
+    SmallStack<DelayCtx, 32> delay_stack;
     struct StatusCtx {
         std::uint32_t mode1 = 0;
         std::uint32_t astat = 0;
         std::uint32_t astaty = 0;
     };
-    std::vector<StatusCtx> status_stack;
+    SmallStack<StatusCtx, 32> status_stack;
     std::uint32_t astaty = 0;
     std::uint32_t stkyy = 0;
     std::uint32_t astat_ring[8] = {};
@@ -123,7 +152,7 @@ struct SharcCore {
             }
         }
     }
-    std::vector<Loop> loops;
+    SmallStack<Loop, 32> loops;
     bool idle = false;
     unsigned delay_slots = 0;
     std::uint32_t delay_target = 0;
@@ -211,6 +240,28 @@ struct SharcCore {
     static void decode_word(std::uint64_t inst, DecodedInst& d);
 
     void raise_interrupt(unsigned vec);
+    void tick_core_timer(std::uint64_t ticks = 1) {
+        // MODE2 bit 5 = TIMEN (ADSP-21371 Core Timer enable).
+        if (__builtin_expect((mode2 & (1u << 5)) == 0, 1) || ticks == 0) return;
+        if (tcount == 0) {
+            if (tperiod != 0) {
+                tcount = tperiod;
+            }
+            return;
+        }
+        if (ticks < tcount) {
+            tcount -= static_cast<std::uint32_t>(ticks);
+            return;
+        }
+        const std::uint64_t after = ticks - tcount;
+        if (tperiod != 0) {
+            tcount = tperiod - static_cast<std::uint32_t>(after % tperiod);
+        } else {
+            tcount = 0;
+        }
+        raise_interrupt(5);   // TMZHI (timer = 0, high priority)
+        raise_interrupt(31);  // TMZLI (timer = 0, low priority)
+    }
     bool has_pending_interrupt() const {
         if (irq_depth > 0 || !(mode1 & (1u << 12))) return false;
         if (delay_slots && !idle) return false;
@@ -318,11 +369,12 @@ struct SharcCore {
     bool ep0_pending = false;
     std::uint64_t ep0_due_step = 0;
     std::uint32_t ep0_cp = 0;
+    std::uint32_t ep0_dmac = 0;
     void run_ep_dma(std::uint32_t dmac, std::uint32_t cp);
     void tick_ep_dma() {
         if (ep0_pending && steps >= ep0_due_step) {
             ep0_pending = false;
-            run_ep_dma(dm[0x180B], ep0_cp);
+            run_ep_dma(ep0_dmac, ep0_cp);
             raise_interrupt(20);
         }
     }

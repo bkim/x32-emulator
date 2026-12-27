@@ -8,9 +8,11 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -92,7 +94,13 @@ bool write_all(sock_t fd, const void* src, std::size_t n) {
     int w = ::send(fd, reinterpret_cast<const char*>(p + sent),
                    static_cast<int>(n - sent), 0);
 #else
-    ssize_t w = ::send(fd, p + sent, n - sent, 0);
+    ssize_t w = ::send(fd, p + sent, n - sent,
+#ifdef MSG_NOSIGNAL
+                       MSG_NOSIGNAL
+#else
+                       0
+#endif
+    );
 #endif
     if (w <= 0) return false;
     sent += static_cast<std::size_t>(w);
@@ -136,7 +144,49 @@ sock_t connect_tcp(const std::string& host, int port) {
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
                  reinterpret_cast<const char*>(&one), sizeof(one));
-    if (::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
+#ifdef _WIN32
+    u_long nb = 1;
+    ::ioctlsocket(fd, FIONBIO, &nb);
+#else
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
+    int rc = ::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+    bool ok = (rc == 0);
+    if (!ok) {
+#ifdef _WIN32
+      const bool in_prog = (::WSAGetLastError() == WSAEWOULDBLOCK ||
+                            ::WSAGetLastError() == WSAEINPROGRESS);
+#else
+      const bool in_prog = (errno == EINPROGRESS);
+#endif
+      if (in_prog) {
+        fd_set wset;
+        FD_ZERO(&wset);
+        FD_SET(fd, &wset);
+        timeval ctv{};
+        ctv.tv_sec = 0;
+        ctv.tv_usec = 250000;
+        if (::select(static_cast<int>(fd) + 1, nullptr, &wset, nullptr, &ctv) > 0) {
+          int so_err = 0;
+          socklen_t len = sizeof(so_err);
+          if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                           reinterpret_cast<char*>(&so_err), &len) == 0 &&
+              so_err == 0) {
+            ok = true;
+          }
+        }
+      }
+    }
+    if (ok) {
+#ifdef _WIN32
+      u_long b = 0;
+      ::ioctlsocket(fd, FIONBIO, &b);
+#else
+      if (fl >= 0) ::fcntl(fd, F_SETFL, fl);
+#endif
+      break;
+    }
     close_sock(fd);
     fd = kBadSock;
   }
@@ -164,8 +214,6 @@ void VncClient::stop() {
     sock_t s = from_fd(fd_);
     if (s != kBadSock) {
       shutdown_sock(s);
-      close_sock(s);
-      fd_ = -1;
     }
   }
   if (th_.joinable()) th_.join();
@@ -226,11 +274,14 @@ void VncClient::run_loop() {
     DWORD tv_ms = 200;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
                  reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
 #else
     timeval tv{};
     tv.tv_sec = 0;
     tv.tv_usec = 200000;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
     auto close_conn = [&]() {
@@ -315,16 +366,32 @@ void VncClient::run_loop() {
     const int fb_w = be16(sinit);
     const int fb_h = be16(sinit + 2);
     const std::uint32_t name_len = be32(sinit + 20);
-    if (name_len > 0 && name_len < 65536) {
-      std::vector<std::uint8_t> skip(name_len);
-      if (!read_exact(fd, skip.data(), name_len, stop_)) {
+    if (name_len > 65536u) {
+      close_conn();
+      if (!stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      continue;
+    }
+    if (name_len > 0) {
+      std::uint32_t rem = name_len;
+      std::uint8_t sink[4096];
+      bool read_ok = true;
+      while (rem > 0) {
+        std::size_t chunk = std::min<std::size_t>(rem, sizeof(sink));
+        if (!read_exact(fd, sink, chunk, stop_)) {
+          read_ok = false;
+          break;
+        }
+        rem -= static_cast<std::uint32_t>(chunk);
+      }
+      if (!read_ok) {
         close_conn();
+        if (!stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
         continue;
       }
     }
     if (fb_w <= 0 || fb_h <= 0 || fb_w > 4096 || fb_h > 4096) {
       close_conn();
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (!stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
       continue;
     }
 
@@ -403,6 +470,9 @@ void VncClient::run_loop() {
           std::uint8_t hdr[3]{};
           if (!read_exact(fd, hdr, 3, stop_)) goto disconnected;
           const std::uint16_t nrects = be16(hdr + 1);
+          struct DirtyRect { int x0, y0, x1, y1; };
+          std::vector<DirtyRect> dirty;
+          dirty.reserve(nrects);
           for (std::uint16_t r = 0; r < nrects; ++r) {
             std::uint8_t rhdr[12]{};
             if (!read_exact(fd, rhdr, 12, stop_)) goto disconnected;
@@ -412,8 +482,15 @@ void VncClient::run_loop() {
             const int rh = be16(rhdr + 6);
             const std::int32_t enc = bes32(rhdr + 8);
             if (enc != 0) goto disconnected;  // only requested Raw
+            if (rx < 0 || ry < 0 || rw < 0 || rh < 0 ||
+                rx + rw > fb_w || ry + rh > fb_h) {
+              goto disconnected;
+            }
             const std::size_t nbytes =
                 static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u;
+            if (nbytes > static_cast<std::size_t>(fb_w) * static_cast<std::size_t>(fb_h) * 4u) {
+              goto disconnected;
+            }
             if (nbytes > 0) {
               rect_buf.resize(nbytes);
               if (!read_exact(fd, rect_buf.data(), nbytes, stop_)) {
@@ -439,25 +516,36 @@ void VncClient::run_loop() {
                     px32[px] |= 0xFF000000u;
                   }
                 }
+                dirty.push_back({x0, y0, x1, y1});
               }
             }
           }
           std::size_t non_black = 0;
-          const std::size_t total_px =
-              static_cast<std::size_t>(fb_w) * static_cast<std::size_t>(fb_h);
-          const auto* all32 = reinterpret_cast<const std::uint32_t*>(staging.data());
-          for (std::size_t i = 0; i < total_px; ++i) {
-            if ((all32[i] & 0x00FFFFFFu) != 0u) ++non_black;
+          const bool do_count = count_non_black_.load(std::memory_order_relaxed);
+          if (do_count) {
+            const std::size_t total_px =
+                static_cast<std::size_t>(fb_w) * static_cast<std::size_t>(fb_h);
+            const auto* all32 = reinterpret_cast<const std::uint32_t*>(staging.data());
+            for (std::size_t i = 0; i < total_px; ++i) {
+              if ((all32[i] & 0x00FFFFFFu) != 0u) ++non_black;
+            }
           }
           {
             std::lock_guard<std::mutex> lk(fb_mu_);
             if (fb_.rgba.size() != staging.size()) {
               fb_.rgba = staging;
             } else {
-              std::memcpy(fb_.rgba.data(), staging.data(), staging.size());
+              for (const auto& dr : dirty) {
+                const std::size_t copy_bytes = static_cast<std::size_t>(dr.x1 - dr.x0) * 4u;
+                for (int dy = dr.y0; dy < dr.y1; ++dy) {
+                  const std::size_t off =
+                      (static_cast<std::size_t>(dy) * fb_w + dr.x0) * 4u;
+                  std::memcpy(fb_.rgba.data() + off, staging.data() + off, copy_bytes);
+                }
+              }
             }
             fb_.frame_count++;
-            fb_.non_black_pixels = non_black;
+            if (do_count) fb_.non_black_pixels = non_black;
           }
           frame_seq_.fetch_add(1, std::memory_order_release);
           got_update = true;
@@ -475,15 +563,20 @@ void VncClient::run_loop() {
           std::uint8_t ct[7]{};
           if (!read_exact(fd, ct, 7, stop_)) goto disconnected;
           const std::uint32_t clen = be32(ct + 3);
-          if (clen > 0 && clen < 1048576) {
-            std::vector<std::uint8_t> skip(clen);
-            if (!read_exact(fd, skip.data(), clen, stop_)) goto disconnected;
+          if (clen > 0) {
+            std::uint32_t rem = clen;
+            std::uint8_t sink[4096];
+            while (rem > 0) {
+              std::size_t chunk = std::min<std::size_t>(rem, sizeof(sink));
+              if (!read_exact(fd, sink, chunk, stop_)) goto disconnected;
+              rem -= static_cast<std::uint32_t>(chunk);
+            }
           }
         } else {
           goto disconnected;
         }
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
   disconnected:

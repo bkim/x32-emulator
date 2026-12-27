@@ -43,13 +43,14 @@ std::uint64_t compute_abi_tag() {
     auto mix = [&](std::uint64_t v) {
         h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
     };
-    mix(7); // + counted DO loops, cold out-of-line slow helpers, -O3 -fno-math-errno, embedded headers
+    mix(18); // + always_inline compute_alu lambdas, deferred q.breg load, direct musttail chunk jumps
     mix(embedded::kEmbeddedHeadersHash);
     mix(sizeof(SharcCore));
     mix(sizeof(SharcCore::JitCallbacks));
     mix(offsetof(SharcCore, dm));
     mix(offsetof(SharcCore, sdram));
     mix(offsetof(SharcCore, dm_page_aliased));
+    mix(offsetof(SharcCore, aliased_1k_mask));
     mix(offsetof(SharcCore, r));
     mix(offsetof(SharcCore, s));
     mix(offsetof(SharcCore, ireg));
@@ -100,13 +101,15 @@ struct LoopDesc {
 struct EmitCtx {
     bool fast_imdw0 = false;
     int simd_mode = -1; // -1=dynamic, 0=SISD only, 1=SIMD active
-    bool flags_needed = true;
+    unsigned flags_needed = inl::kFlagAll;
+    std::uint32_t raw_ok_mask = 0u;
+    bool raw_const_ok = false;
 };
 
-constexpr unsigned kFlagAlu = 1u;
-constexpr unsigned kFlagMult = 2u;
-constexpr unsigned kFlagShift = 4u;
-constexpr unsigned kFlagAll = 7u;
+using inl::kFlagAlu;
+using inl::kFlagMult;
+using inl::kFlagShift;
+using inl::kFlagAll;
 
 bool writes_ctrl_sreg(unsigned ureg) {
     // mode1 (0x72), irptl/imask/imaskp/lrptl (0x7A..0x7D), pcstack (0x64)
@@ -135,7 +138,7 @@ bool is_inline_safe(const SharcCore::DecodedInst& di) {
     case SharcCore::DK_T14: {
         const bool d = di.sub & 1;
         const std::uint32_t addr = static_cast<std::uint32_t>(inst);
-        if (d && (writes_ctrl_sreg(di.a) || addr == 0x30024u || addr == 0x1826u)) return false;
+        if (d && (writes_ctrl_sreg(di.a) || addr == 0x30024u || addr == 0x1826u || addr == 0x1836u)) return false;
         return true;
     }
     case SharcCore::DK_T15A: {
@@ -328,11 +331,14 @@ std::string find_jit_compiler() {
         }
     }
 #else
+    if (const char* env_cc = std::getenv("X32_JIT_CC"); env_cc && *env_cc) {
+        return std::string(env_cc);
+    }
     const char* abs_cands[] = {
 #ifdef __APPLE__
         "/usr/bin/clang++", "/opt/homebrew/opt/llvm/bin/clang++", "/usr/local/bin/clang++",
 #else
-        "/usr/bin/clang++", "/usr/bin/g++", "/usr/local/bin/clang++", "/usr/local/bin/g++",
+        "/usr/bin/g++", "/usr/local/bin/g++", "/usr/bin/clang++", "/usr/local/bin/clang++",
 #endif
     };
     for (const char* c : abs_cands) {
@@ -340,7 +346,11 @@ std::string find_jit_compiler() {
     }
     const char* path_env = std::getenv("PATH");
     if (path_env) {
+#ifdef __APPLE__
         const char* names[] = {"clang++", "g++"};
+#else
+        const char* names[] = {"g++", "clang++"};
+#endif
         for (const char* name : names) {
             std::string pstr(path_env);
             std::size_t start = 0;
@@ -503,15 +513,15 @@ std::vector<std::uint8_t> compute_block_flag_liveness(
     const SharcCore& core, std::uint32_t b0, std::uint32_t b1,
     bool has_t13a) {
     const std::size_t n = b1 - b0 + 1;
-    if (has_t13a) return std::vector<std::uint8_t>(n, 1);
-    std::vector<std::uint8_t> need(n, 1);
+    if (has_t13a) return std::vector<std::uint8_t>(n, kFlagAll);
+    std::vector<std::uint8_t> need(n, kFlagAll);
     unsigned live = kFlagAll;
     for (std::size_t idx = n; idx > 0; --idx) {
         SharcCore::DecodedInst di{};
         SharcCore::decode_word(core.pm[b0 + static_cast<std::uint32_t>(idx - 1)], di);
         unsigned rd = 0, wc = 0, kl = 0;
         inst_flag_io(di, rd, wc, kl);
-        need[idx - 1] = (wc & live) != 0 ? 1 : 0;
+        need[idx - 1] = static_cast<std::uint8_t>(wc & live);
         live = (live & ~kl) | rd;
     }
     return need;
@@ -521,7 +531,7 @@ std::vector<std::uint8_t> compute_loop_body_flag_liveness(
     const SharcCore& core, std::uint32_t b0, std::uint32_t lend,
     bool has_t13a) {
     const std::size_t n = lend - b0 + 1;
-    if (has_t13a) return std::vector<std::uint8_t>(n, 1);
+    if (has_t13a) return std::vector<std::uint8_t>(n, kFlagAll);
     std::vector<unsigned> rd(n), wc(n), kl(n);
     for (std::size_t i = 0; i < n; ++i) {
         SharcCore::DecodedInst di{};
@@ -534,33 +544,184 @@ std::vector<std::uint8_t> compute_loop_body_flag_liveness(
     for (int pass = 0; pass < 2; ++pass) {
         for (std::size_t idx = n; idx > 0; --idx) {
             const std::size_t k = idx - 1;
-            need[k] = (wc[k] & live) != 0 ? 1 : 0;
+            need[k] = static_cast<std::uint8_t>(wc[k] & live);
             live = (live & ~kl[k]) | rd[k];
         }
     }
     return need;
 }
 
-const char* dm_rd_fn(const EmitCtx& ctx, bool pm_bus) {
+const char* dm_rd_fn(const EmitCtx& ctx, bool pm_bus, bool is_raw = false) {
+    if (is_raw) return "jit_rd_raw(dm,";
     if (ctx.fast_imdw0) return pm_bus ? "jit_read_pm32_0(*c,dm," : "jit_read_dm0(*c,dm,";
     return pm_bus ? "jit_read_pm32(*c," : "jit_read_dm(*c,";
 }
 
-const char* dm_wr_fn(const EmitCtx& ctx, bool pm_bus) {
+const char* dm_wr_fn(const EmitCtx& ctx, bool pm_bus, bool is_raw = false) {
+    if (is_raw) return "jit_wr_raw(dm,";
     if (ctx.fast_imdw0) return pm_bus ? "jit_write_pm32_0(*c,dm,aliased," : "jit_write_dm0(*c,dm,aliased,";
     return pm_bus ? "jit_write_pm32(*c," : "jit_write_dm(*c,";
 }
 
+// Registers one translated block touches, gathered while its instructions are emitted.
+struct RegUse {
+    std::uint32_t rd[6] = {}, wr[6] = {}; // r, s, ireg, mreg, lreg, breg bit masks
+    bool mr[2] = {};                      // multiplier accumulators of PEx / PEy
+    unsigned n_float = 0, n_int = 0;
+    void read(unsigned file, unsigned i) { rd[file] |= 1u << i; }
+    void write(unsigned file, unsigned i) { rd[file] |= 1u << i; wr[file] |= 1u << i; }
+};
+thread_local RegUse g_use;
+
+void note_compute(bool pe_y, std::uint64_t inst) {
+    const unsigned f = pe_y ? 1u : 0u;
+    const unsigned cu = static_cast<unsigned>((inst >> 20) & 7);
+    const unsigned op = static_cast<unsigned>((inst >> 12) & 0xFF);
+    auto fld = [&](unsigned sh) { return static_cast<unsigned>((inst >> sh) & 0xF); };
+    if (cu >= 4) {
+        g_use.read(f, static_cast<unsigned>((inst >> 6) & 3));
+        g_use.read(f, 4 + static_cast<unsigned>((inst >> 4) & 3));
+        g_use.read(f, 8 + static_cast<unsigned>((inst >> 2) & 3));
+        g_use.read(f, 12 + static_cast<unsigned>(inst & 3));
+        g_use.write(f, fld(12));
+        g_use.write(f, fld(8));
+        if (cu >= 6) g_use.write(f, fld(16));
+        const bool is_f = cu == 7 || (cu < 6 && ((inst >> 16) & 0x3F) >= 0x18);
+        if (cu < 6 && !is_f) g_use.mr[f] = true;
+        ++(is_f ? g_use.n_float : g_use.n_int);
+        return;
+    }
+    g_use.read(f, fld(4));
+    g_use.read(f, fld(0));
+    g_use.write(f, fld(8));
+    if (cu == 0 && (op & 0x70) == 0x70) g_use.write(f, fld(12));
+    if (cu == 1 && op != 0x30) g_use.mr[f] = true;
+    const bool is_f = (cu == 0 && op >= 0x80) || (cu == 1 && op == 0x30);
+    ++(is_f ? g_use.n_float : g_use.n_int);
+}
+
+void replace_all(std::string& s, const char* from, const char* to) {
+    const std::size_t fl = std::strlen(from), tl = std::strlen(to);
+    std::string out;
+    out.reserve(s.size() + s.size() / 8);
+    std::size_t p = 0, q;
+    while ((q = s.find(from, p)) != std::string::npos) {
+        out.append(s, p, q - p);
+        out.append(to, tl);
+        p = q + fl;
+    }
+    out.append(s, p, std::string::npos);
+    s.swap(out);
+}
+
+// Rewrites a run of emitted instructions to work on a local JitRegs copy `q`.
+// Returns false (leaving the text alone) if the run may swap register banks.
+bool cache_regs(std::string& body, std::string& pre, std::string& win_init, std::string& post) {
+    if (body.find("set_ureg_c<114>") != std::string::npos ||
+        body.find("slow_set_mode1") != std::string::npos ||
+        body.find("astat_ring") != std::string::npos) {
+        return false;
+    }
+    RegUse use = g_use;
+    static const char* const kFiles[6] = {"r", "s", "ireg", "mreg", "lreg", "breg"};
+    for (const char* n : kFiles) {
+        replace_all(body, (std::string("c->") + n + "[").c_str(), (std::string("q.") + n + "[").c_str());
+    }
+    replace_all(body, "c->astat", "q.astat");
+    replace_all(body, "c->mode1", "q.mode1");
+    replace_all(body, "post_mod_fast(*c,", "post_mod_fast(q,");
+    replace_all(body, "get_ureg_c<", "get_ureg_q<");
+    replace_all(body, "set_ureg_c<", "set_ureg_q<");
+    replace_all(body, "return done;", "wb();return done;");
+    for (std::size_t p = 0; (p = body.find("compute_", p)) != std::string::npos;) {
+        p = body.find("(*c,", p);
+        body.replace(p, 4, "(q,");
+    }
+    std::uint32_t breg_exp_rd = 0u;
+    for (std::size_t p = 0; (p = body.find("et_ureg_q<", p)) != std::string::npos;) {
+        const bool set = p > 0 && body[p - 1] == 's';
+        const unsigned u = static_cast<unsigned>(std::strtoul(body.c_str() + p + 10, nullptr, 10));
+        const unsigned g = (u >> 4) & 0xF, i = u & 0xF;
+        static const int kFileOf[6] = {0, 2, 3, 4, 5, 1};
+        if (g < 6) {
+            if (set) use.write(static_cast<unsigned>(kFileOf[g]), i);
+            else {
+                use.read(static_cast<unsigned>(kFileOf[g]), i);
+                if (g == 4) breg_exp_rd |= 1u << i;
+            }
+            if (set && g == 4) use.write(2, i);
+        }
+        p = body.find("(*c", p);
+        body.insert(p + 3, ",q");
+    }
+    for (unsigned f = 0; f < 6; ++f) {
+        const std::string pat = std::string("q.") + kFiles[f] + "[";
+        for (std::size_t p = 0; (p = body.find(pat, p)) != std::string::npos;) {
+            p += pat.size();
+            char* e = nullptr;
+            const unsigned i = static_cast<unsigned>(std::strtoul(body.c_str() + p, &e, 10));
+            if (e[0] == ']' && e[1] == '=' && e[2] != '=') use.write(f, i);
+            else use.read(f, i);
+        }
+    }
+    for (std::size_t p = 0; (p = body.find("post_mod_fast(q,", p)) != std::string::npos;) {
+        p += 16;
+        const unsigned i = static_cast<unsigned>(std::strtoul(body.c_str() + p, nullptr, 10));
+        use.write(2, i);
+        use.read(4, i);
+        use.read(5, i);
+    }
+    use.rd[4] |= use.rd[5];
+    use.rd[5] |= use.rd[4];
+    char b[96];
+    pre = use.n_float > use.n_int ? "JitRegs<RegF> q;" : "JitRegs<RegI> q;";
+    pre += "q.mode1=c->mode1;q.astat=c->astat;q.astaty=c->astaty;";
+    std::string wb;
+    wb.reserve(512);
+    win_init.clear();
+    wb += "c->astat=q.astat;c->astaty=q.astaty;";
+    for (unsigned f = 0; f < 6; ++f) {
+        for (unsigned i = 0; i < 16; ++i) {
+            if ((use.rd[f] >> i) & 1u) {
+                std::snprintf(b, sizeof(b), "q.%s[%u]=c->%s[%u];", kFiles[f], i, kFiles[f], i);
+                if (f == 5 && ((use.wr[5] >> i) & 1u) == 0u && ((breg_exp_rd >> i) & 1u) == 0u) win_init += b;
+                else pre += b;
+            }
+            if ((use.wr[f] >> i) & 1u) {
+                std::snprintf(b, sizeof(b), "c->%s[%u]=q.%s[%u];", kFiles[f], i, kFiles[f], i);
+                wb += b;
+            }
+        }
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!((use.rd[4] >> i) & 1u)) continue;
+        std::snprintf(b, sizeof(b), "q.window(%u);", i);
+        win_init += b;
+    }
+    static const char* const kMr[4] = {"mrf", "mrb", "msf", "msb"};
+    for (unsigned k = 0; k < 4; ++k) {
+        if (!use.mr[k / 2]) continue;
+        std::snprintf(b, sizeof(b), "q.%s=c->%s;", kMr[k], kMr[k]);
+        pre += b;
+        std::snprintf(b, sizeof(b), "c->%s=q.%s;", kMr[k], kMr[k]);
+        wb += b;
+    }
+    replace_all(body, "wb();", wb.c_str());
+    pre += "\n";
+    post = wb + "\n";
+    return true;
+}
+
 void emit_compute(std::string& o, bool pe_y, std::uint64_t inst,
-                  std::uint32_t pc_now, bool flags_needed) {
+                  std::uint32_t pc_now, unsigned flag_mask) {
     if ((inst & 0x7FFFFFull) == 0) return;
+    note_compute(pe_y, inst);
     const unsigned cu = static_cast<unsigned>((inst >> 20) & 7);
     const unsigned op = static_cast<unsigned>((inst >> 12) & 0xFF);
     const unsigned rn = static_cast<unsigned>((inst >> 8) & 0xF);
     const unsigned rx = static_cast<unsigned>((inst >> 4) & 0xF);
     const unsigned ry = static_cast<unsigned>(inst & 0xF);
     const char* py = pe_y ? "true" : "false";
-    const char* fl = flags_needed ? "true" : "false";
     char buf[256];
 
     if (cu >= 6) {
@@ -572,8 +733,9 @@ void emit_compute(std::string& o, bool pe_y, std::uint64_t inst,
         const unsigned xa = 8 + static_cast<unsigned>((inst >> 2) & 3);
         const unsigned ya = 12 + static_cast<unsigned>(inst & 3);
         std::snprintf(buf, sizeof(buf),
-                      "compute_cu%u<%s,%s>(*c,%u,%u,%u,%u,%u,%u,%u);",
-                      cu == 7 ? 7u : 6u, py, fl, rs, rm, ra, xm, ym, xa, ya);
+                      "compute_cu%u<%s,%uu>(*c,%u,%u,%u,%u,%u,%u,%u);",
+                      cu == 7 ? 7u : 6u, py, flag_mask & (kFlagAlu | kFlagMult),
+                      rs, rm, ra, xm, ym, xa, ya);
         o += buf;
     } else if (cu >= 4) {
         const unsigned cop = static_cast<unsigned>((inst >> 16) & 0x3F);
@@ -584,23 +746,26 @@ void emit_compute(std::string& o, bool pe_y, std::uint64_t inst,
         const unsigned xa = 8 + static_cast<unsigned>((inst >> 2) & 3);
         const unsigned ya = 12 + static_cast<unsigned>(inst & 3);
         std::snprintf(buf, sizeof(buf),
-                      "if(!compute_mf<%s,%u,%s>(*c,%u,%u,%u,%u,%u,%u)){c->pc=0x%xu;"
+                      "if(!compute_mf<%s,%u,%uu>(*c,%u,%u,%u,%u,%u,%u)){c->pc=0x%xu;"
                       "if(!c->skip_unknown){++c->unsupported;c->last_error=SharcCore::Result::unsupported;return done;}}",
-                      py, cop, fl, rm, ra, xm, ym, xa, ya, pc_now);
+                      py, cop, flag_mask & (kFlagAlu | kFlagMult), rm, ra, xm, ym, xa, ya, pc_now);
         o += buf;
     } else if (cu == 1) {
+        const char* fl = (flag_mask & kFlagMult) ? "true" : "false";
         std::snprintf(buf, sizeof(buf),
                       "if(!compute_mult<%s,0x%xu,%s>(*c,%u,%u,%u)){c->pc=0x%xu;"
                       "if(!c->skip_unknown){++c->unsupported;c->last_error=SharcCore::Result::unsupported;return done;}}",
                       py, op, fl, rn, rx, ry, pc_now);
         o += buf;
     } else if (cu == 2) {
+        const char* fl = (flag_mask & kFlagShift) ? "true" : "false";
         std::snprintf(buf, sizeof(buf),
                       "if(!compute_shifter<%s,2,0x%xu,%s>(*c,%u,%u,%u)){c->pc=0x%xu;"
                       "if(!c->skip_unknown){++c->unsupported;c->last_error=SharcCore::Result::unsupported;return done;}}",
                       py, op, fl, rn, rx, ry, pc_now);
         o += buf;
     } else if (cu == 0) {
+        const char* fl = (flag_mask & (kFlagAlu | kFlagShift)) ? "true" : "false";
         std::snprintf(buf, sizeof(buf),
                       "if(!compute_alu<%s,0x%xu,%s>(*c,0x%llxull,%u,%u,%u)){c->pc=0x%xu;"
                       "if(!c->skip_unknown){++c->unsupported;c->last_error=SharcCore::Result::unsupported;return done;}}",
@@ -615,7 +780,7 @@ void emit_compute(std::string& o, bool pe_y, std::uint64_t inst,
 }
 
 void emit_imm_shift(std::string& o, bool pe_y, std::uint64_t inst,
-                    std::uint32_t pc_now, bool flags_needed) {
+                    std::uint32_t pc_now, unsigned flag_mask) {
     const unsigned op6 = static_cast<unsigned>((inst >> 16) & 0x3F);
     const unsigned data = static_cast<unsigned>((inst >> 8) & 0xFF);
     const unsigned dataex = ((inst >> 45) & 7) == 4
@@ -629,7 +794,7 @@ void emit_imm_shift(std::string& o, bool pe_y, std::uint64_t inst,
     std::snprintf(buf, sizeof(buf),
                   "if(!compute_imm_shift<%s,0x%xu,%s>(*c,0x%xu,%u,%u)){c->pc=0x%xu;"
                   "++c->unsupported;c->last_error=SharcCore::Result::unsupported;return done;}",
-                  pe_y ? "true" : "false", oo, flags_needed ? "true" : "false",
+                  pe_y ? "true" : "false", oo, (flag_mask & kFlagShift) ? "true" : "false",
                   data12, rn, rx, pc_now);
     o += buf;
 }
@@ -644,7 +809,7 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                       bool need_ring, int step_off,
                       const EmitCtx& ctx) {
     const std::uint64_t inst = di.raw;
-    const bool fn = ctx.flags_needed;
+    const unsigned fn = ctx.flags_needed;
     const bool may_y = (ctx.simd_mode != 0);
     const bool always_y = (ctx.simd_mode == 1);
     char b[2048];
@@ -663,21 +828,23 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                       "uint64_t dms=c->r[%u],pms=c->r[%u];",
                       dmi, 8 + pmi, dreg, pdreg);
         o += b;
+        const bool dm_raw = (ctx.raw_ok_mask & (1u << dmi)) != 0u;
+        const bool pm_raw = (ctx.raw_ok_mask & (1u << (8u + pmi))) != 0u;
         if (!dmd) {
-            o += "uint64_t dml="; o += dm_rd_fn(ctx, false); o += "dma);";
+            o += "uint64_t dml="; o += dm_rd_fn(ctx, false, dm_raw); o += "dma);";
         }
         if (!pmd) {
-            o += "uint64_t pml="; o += dm_rd_fn(ctx, true); o += "pma);";
+            o += "uint64_t pml="; o += dm_rd_fn(ctx, true, pm_raw); o += "pma);";
         }
         emit_compute(o, false, inst, pc_now, fn);
         if (dmd) {
-            o += dm_wr_fn(ctx, false); o += "dma,uint32_t(dms));";
+            o += dm_wr_fn(ctx, false, dm_raw); o += "dma,uint32_t(dms));";
         } else {
             std::snprintf(b, sizeof(b), "c->r[%u]=dml;", dreg);
             o += b;
         }
         if (pmd) {
-            o += dm_wr_fn(ctx, true); o += "pma,uint32_t(pms));";
+            o += dm_wr_fn(ctx, true, pm_raw); o += "pma,uint32_t(pms));";
         } else {
             std::snprintf(b, sizeof(b), "c->r[%u]=pml;", pdreg);
             o += b;
@@ -692,20 +859,20 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                           dreg, pdreg);
             o += b;
             if (!dmd) {
-                o += "uint64_t ydml="; o += dm_rd_fn(ctx, false); o += "yd);";
+                o += "uint64_t ydml="; o += dm_rd_fn(ctx, false, dm_raw); o += "yd);";
             }
             if (!pmd) {
-                o += "uint64_t ypml="; o += dm_rd_fn(ctx, true); o += "yp);";
+                o += "uint64_t ypml="; o += dm_rd_fn(ctx, true, pm_raw); o += "yp);";
             }
             emit_compute(o, true, inst, pc_now, fn);
             if (dmd) {
-                o += dm_wr_fn(ctx, false); o += "yd,uint32_t(ydms));";
+                o += dm_wr_fn(ctx, false, dm_raw); o += "yd,uint32_t(ydms));";
             } else {
                 std::snprintf(b, sizeof(b), "c->s[%u]=ydml;", dreg);
                 o += b;
             }
             if (pmd) {
-                o += dm_wr_fn(ctx, true); o += "yp,uint32_t(ypms));";
+                o += dm_wr_fn(ctx, true, pm_raw); o += "yp,uint32_t(ypms));";
             } else {
                 std::snprintf(b, sizeof(b), "c->s[%u]=ypml;", pdreg);
                 o += b;
@@ -775,6 +942,7 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
         o += b;
         if (may_y) o += "if(xt){";
         o += "uint64_t val=0;";
+        const bool t3_raw = (ctx.raw_ok_mask & (1u << ia)) != 0u;
         if (ureg == 0x6B) {
             if (d) o += "slow_mem_store_ureg(*c," + std::string(g ? "true" : "false") + ",addr,0x6B);";
             emit_compute(o, false, inst, pc_now, fn);
@@ -784,11 +952,11 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                 std::snprintf(b, sizeof(b), "val=get_ureg_c<%u>(*c);", ureg);
                 o += b;
             } else {
-                o += "val="; o += dm_rd_fn(ctx, g); o += "addr);";
+                o += "val="; o += dm_rd_fn(ctx, g, t3_raw); o += "addr);";
             }
             emit_compute(o, false, inst, pc_now, fn);
             if (d) {
-                o += dm_wr_fn(ctx, g); o += "addr,uint32_t(val));";
+                o += dm_wr_fn(ctx, g, t3_raw); o += "addr,uint32_t(val));";
             } else {
                 std::snprintf(b, sizeof(b), "set_ureg_c<%u>(*c,val);", ureg);
                 o += b;
@@ -805,13 +973,13 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                     std::snprintf(b, sizeof(b), "uint64_t yv=c->s[%u];", ureg & 0xF);
                     o += b;
                 } else {
-                    o += "uint64_t yv="; o += dm_rd_fn(ctx, g); o += "ya);";
+                    o += "uint64_t yv="; o += dm_rd_fn(ctx, g, t3_raw); o += "ya);";
                 }
             }
             emit_compute(o, true, inst, pc_now, fn);
             if (is_dreg) {
                 if (d) {
-                    o += dm_wr_fn(ctx, g); o += "ya,uint32_t(yv));";
+                    o += dm_wr_fn(ctx, g, t3_raw); o += "ya,uint32_t(yv));";
                 } else {
                     std::snprintf(b, sizeof(b), "c->s[%u]=yv;", ureg & 0xF);
                     o += b;
@@ -851,10 +1019,11 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                           cond, addr_expr.c_str());
         }
         o += b;
+        const bool t4_raw = (ctx.raw_ok_mask & (1u << i)) != 0u;
         if (d) { std::snprintf(b, sizeof(b), "uint64_t val=c->r[%u];", dreg); o += b; }
-        else { o += "uint64_t val="; o += dm_rd_fn(ctx, g); o += "addr);"; }
+        else { o += "uint64_t val="; o += dm_rd_fn(ctx, g, t4_raw); o += "addr);"; }
         emit_compute(o, false, inst, pc_now, fn);
-        if (d) { o += dm_wr_fn(ctx, g); o += "addr,uint32_t(val));"; }
+        if (d) { o += dm_wr_fn(ctx, g, t4_raw); o += "addr,uint32_t(val));"; }
         else { std::snprintf(b, sizeof(b), "c->r[%u]=val;", dreg); o += b; }
         o += "}";
         if (may_y) {
@@ -863,9 +1032,9 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                           (!d && (i & 7) == 1) ? (g ? "((c->mode1>>22)&1)" : "((c->mode1>>23)&1)") : "false");
             o += b;
             if (d) { std::snprintf(b, sizeof(b), "uint64_t yv=c->s[%u];", dreg); o += b; }
-            else { o += "uint64_t yv="; o += dm_rd_fn(ctx, g); o += "ya);"; }
+            else { o += "uint64_t yv="; o += dm_rd_fn(ctx, g, t4_raw); o += "ya);"; }
             emit_compute(o, true, inst, pc_now, fn);
-            if (d) { o += dm_wr_fn(ctx, g); o += "ya,uint32_t(yv));"; }
+            if (d) { o += dm_wr_fn(ctx, g, t4_raw); o += "ya,uint32_t(yv));"; }
             else { std::snprintf(b, sizeof(b), "c->s[%u]=yv;", dreg); o += b; }
             o += "}";
         }
@@ -980,10 +1149,11 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                           cond, i);
         }
         o += b;
+        const bool t6_raw = (ctx.raw_ok_mask & (1u << i)) != 0u;
         if (d) { std::snprintf(b, sizeof(b), "uint64_t val=c->r[%u];", dreg); o += b; }
-        else { o += "uint64_t val="; o += dm_rd_fn(ctx, g); o += "addr);"; }
+        else { o += "uint64_t val="; o += dm_rd_fn(ctx, g, t6_raw); o += "addr);"; }
         emit_imm_shift(o, false, inst, pc_now, fn);
-        if (d) { o += dm_wr_fn(ctx, g); o += "addr,uint32_t(val));"; }
+        if (d) { o += dm_wr_fn(ctx, g, t6_raw); o += "addr,uint32_t(val));"; }
         else { std::snprintf(b, sizeof(b), "c->r[%u]=val;", dreg); o += b; }
         o += "}";
         if (may_y) {
@@ -992,9 +1162,9 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
                           (!d && (i & 7) == 1) ? (g ? "((c->mode1>>22)&1)" : "((c->mode1>>23)&1)") : "false");
             o += b;
             if (d) { std::snprintf(b, sizeof(b), "uint64_t yv=c->s[%u];", dreg); o += b; }
-            else { o += "uint64_t yv="; o += dm_rd_fn(ctx, g); o += "ya);"; }
+            else { o += "uint64_t yv="; o += dm_rd_fn(ctx, g, t6_raw); o += "ya);"; }
             emit_imm_shift(o, true, inst, pc_now, fn);
-            if (d) { o += dm_wr_fn(ctx, g); o += "ya,uint32_t(yv));"; }
+            if (d) { o += dm_wr_fn(ctx, g, t6_raw); o += "ya,uint32_t(yv));"; }
             else { std::snprintf(b, sizeof(b), "c->s[%u]=yv;", dreg); o += b; }
             o += "}";
         }
@@ -1047,6 +1217,7 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
         const unsigned ureg = di.a;
         const std::uint32_t addr = static_cast<std::uint32_t>(inst);
         const bool is_dreg = ((ureg >> 4) & 7) == 0;
+        const bool t14_raw = ctx.raw_const_ok;
         if (ureg == 0x6B) {
             std::snprintf(b, sizeof(b), "%s(*c,%s,0x%xu,0x6Bu);",
                           d ? "slow_mem_store_ureg" : "slow_mem_load_ureg",
@@ -1054,22 +1225,22 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
             o += b;
         } else if (d) {
             std::snprintf(b, sizeof(b), "%s0x%xu,uint32_t(get_ureg_c<%u>(*c)));",
-                          dm_wr_fn(ctx, g), addr, ureg);
+                          dm_wr_fn(ctx, g, t14_raw), addr, ureg);
             o += b;
             if (is_dreg && may_y && addr >= SharcCore::kRamBase) {
                 if (!always_y) o += "if(__builtin_expect(c->simd(),0))";
                 std::snprintf(b, sizeof(b), "%s0x%xu,uint32_t(c->s[%u]));",
-                              dm_wr_fn(ctx, g), addr + 1, ureg & 0xF);
+                              dm_wr_fn(ctx, g, t14_raw), addr + 1, ureg & 0xF);
                 o += b;
             }
         } else {
             std::snprintf(b, sizeof(b), "set_ureg_c<%u>(*c,%s0x%xu));",
-                          ureg, dm_rd_fn(ctx, g), addr);
+                          ureg, dm_rd_fn(ctx, g, t14_raw), addr);
             o += b;
             if (is_dreg && may_y && addr >= SharcCore::kRamBase) {
                 if (!always_y) o += "if(__builtin_expect(c->simd(),0))";
                 std::snprintf(b, sizeof(b), "c->s[%u]=%s0x%xu);",
-                              ureg & 0xF, dm_rd_fn(ctx, g), addr + 1);
+                              ureg & 0xF, dm_rd_fn(ctx, g, t14_raw), addr + 1);
                 o += b;
             }
         }
@@ -1081,7 +1252,9 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
         const unsigned i = di.a, ureg = di.b;
         const std::uint32_t off = static_cast<std::uint32_t>(inst);
         const bool is_dreg = ((ureg >> 4) & 7) == 0;
-        std::snprintf(b, sizeof(b), "uint32_t addr=c->ireg[%u]+0x%xu;", i + (g ? 8 : 0), off);
+        const unsigned ia = i + (g ? 8u : 0u);
+        const bool t15_raw = (ctx.raw_ok_mask & (1u << ia)) != 0u;
+        std::snprintf(b, sizeof(b), "uint32_t addr=c->ireg[%u]+0x%xu;", ia, off);
         o += b;
         if (ureg == 0x6B) {
             std::snprintf(b, sizeof(b), "%s(*c,%s,addr,0x6Bu);",
@@ -1090,24 +1263,24 @@ void emit_inline_inst(std::string& o, std::uint32_t pc_now,
             o += b;
         } else if (d) {
             std::snprintf(b, sizeof(b), "%saddr,uint32_t(get_ureg_c<%u>(*c)));",
-                          dm_wr_fn(ctx, g), ureg);
+                          dm_wr_fn(ctx, g, t15_raw), ureg);
             o += b;
             if (is_dreg && may_y) {
                 o += always_y ? "if(__builtin_expect(addr>=0x80000u,1))"
                               : "if(__builtin_expect(c->simd()&&addr>=0x80000u,0))";
                 std::snprintf(b, sizeof(b), "%saddr+1,uint32_t(c->s[%u]));",
-                              dm_wr_fn(ctx, g), ureg & 0xF);
+                              dm_wr_fn(ctx, g, t15_raw), ureg & 0xF);
                 o += b;
             }
         } else {
             std::snprintf(b, sizeof(b), "set_ureg_c<%u>(*c,%saddr));",
-                          ureg, dm_rd_fn(ctx, g));
+                          ureg, dm_rd_fn(ctx, g, t15_raw));
             o += b;
             if (is_dreg && may_y) {
                 o += always_y ? "if(__builtin_expect(addr>=0x80000u,1))"
                               : "if(__builtin_expect(c->simd()&&addr>=0x80000u,0))";
                 std::snprintf(b, sizeof(b), "c->s[%u]=%saddr+1);",
-                              ureg & 0xF, dm_rd_fn(ctx, g));
+                              ureg & 0xF, dm_rd_fn(ctx, g, t15_raw));
                 o += b;
             }
         }
@@ -1229,6 +1402,321 @@ std::mutex& jit_cache_mu() {
 std::unordered_map<std::uint64_t, SharcCore::JitRunFn>& jit_loaded_map() {
     static std::unordered_map<std::uint64_t, SharcCore::JitRunFn> m;
     return m;
+}
+
+struct RawMemPlan {
+    bool can_linear = false;
+    bool can_lin_raw = false;
+    bool can_circ_raw = false;
+    std::uint32_t lin_raw_mask = 0u;
+    std::uint32_t circ_raw_mask = 0u;
+    bool lin_const_ok = false;
+    bool circ_const_ok = false;
+    unsigned dm_acc_count = 0u;
+    std::string lin_cond;
+    std::string lin_raw_cond;
+    std::string circ_raw_cond;
+};
+
+RawMemPlan analyze_raw_mem(const SharcCore& core, std::uint32_t b_lo, std::uint32_t b_hi,
+                           int simd_mode, const std::string& body, bool is_loop, bool want_circ) {
+    RawMemPlan plan;
+    const std::uint32_t span = b_hi - b_lo + 1u;
+    if (span > 64u || body.find("post_mod_fast(q,") == std::string::npos) return plan;
+
+    bool writes_lb = false;
+    bool writes_m = false;
+    std::uint32_t written_i_mask = 0u;
+    for (std::size_t p = 0; (p = body.find("set_ureg_q<", p)) != std::string::npos;) {
+        const unsigned u = static_cast<unsigned>(std::strtoul(body.c_str() + p + 11, nullptr, 10));
+        const unsigned g = (u >> 4) & 0xFu;
+        if (g == 3u || g == 4u) writes_lb = true;
+        if (g == 2u) writes_m = true;
+        if (g == 1u) written_i_mask |= (1u << (u & 0xFu));
+        p += 11;
+    }
+    if (!writes_lb) {
+        std::uint32_t norm_mask = 0u, force_mask = 0u;
+        for (std::size_t p = 0; (p = body.find("post_mod_fast(q,", p)) != std::string::npos;) {
+            p += 16;
+            char* e = nullptr;
+            const unsigned ri = static_cast<unsigned>(std::strtoul(body.c_str() + p, &e, 10));
+            if (ri < 16u) {
+                std::size_t close = body.find(';', p);
+                const bool is_force = (close != std::string::npos &&
+                                       body.find(",true)", p) < close);
+                if (is_force) force_mask |= 1u << ri;
+                else norm_mask |= 1u << ri;
+            }
+        }
+        auto or_regs = [](std::uint32_t mask) -> std::string {
+            std::string s;
+            for (unsigned i = 0; i < 16u; ++i) {
+                if ((mask >> i) & 1u) {
+                    if (!s.empty()) s += '|';
+                    s += "q.lreg[" + std::to_string(i) + "]";
+                }
+            }
+            return s;
+        };
+        std::string fc = or_regs(force_mask);
+        std::string nc = or_regs(norm_mask);
+        if (!fc.empty() || !nc.empty()) {
+            plan.can_linear = true;
+            if (!fc.empty() && !nc.empty()) {
+                plan.lin_cond = "((" + fc + ")|((q.mode1&(1u<<24))?(" + nc + "):0u))==0u";
+            } else if (!fc.empty()) {
+                plan.lin_cond = "(" + fc + ")==0u";
+            } else {
+                plan.lin_cond = "(q.mode1&(1u<<24))==0u||(" + nc + ")==0u";
+            }
+        }
+    }
+    if (writes_m) return plan;
+
+    struct LinOff {
+        std::int64_t c = 0;
+        std::int32_t mc[16] = {};
+        bool is_const() const {
+            for (int j = 0; j < 16; ++j) if (mc[j] != 0) return false;
+            return true;
+        }
+        bool operator==(const LinOff& o) const {
+            if (c != o.c) return false;
+            for (int j = 0; j < 16; ++j) if (mc[j] != o.mc[j]) return false;
+            return true;
+        }
+        void add_const(std::int64_t v) { c += v; }
+        void add_m(unsigned m) { mc[m] += 1; }
+        std::string expr() const {
+            std::string s;
+            if (c != 0) s = "(" + std::to_string(c) + "ll)";
+            for (int j = 0; j < 16; ++j) {
+                if (mc[j] == 0) continue;
+                std::string term = std::to_string(mc[j]) + "ll*std::int64_t(std::int32_t(q.mreg[" + std::to_string(j) + "]))";
+                if (s.empty()) s = term;
+                else s += "+" + term;
+            }
+            return s.empty() ? "0ll" : s;
+        }
+    };
+    struct AccInfo { LinOff off; bool plus1 = false; };
+    LinOff cur[16]{};
+    bool used[16] = {};
+    bool has_wr[16] = {};
+    bool ptr_ok[16] = {};
+    bool circ_safe[16] = {};
+    std::uint32_t ptr_m_mask[16] = {};
+    for (unsigned r = 0; r < 16u; ++r) {
+        ptr_ok[r] = ((written_i_mask >> r) & 1u) == 0u;
+        circ_safe[r] = ptr_ok[r];
+    }
+    std::vector<AccInfo> acc[16];
+    bool const_ok = true;
+    bool has_const_acc = false;
+    std::uint32_t const_wr_lo = 0xFFFFFFFFu, const_wr_hi = 0u;
+    auto rec_acc = [&](unsigned r, const LinOff& off, bool is_wr, bool p1) {
+        ++plan.dm_acc_count;
+        used[r] = true;
+        if (is_wr) has_wr[r] = true;
+        for (auto& a : acc[r]) {
+            if (a.off == off) { if (p1) a.plus1 = true; return; }
+        }
+        acc[r].push_back({off, p1});
+    };
+    for (std::uint32_t k = b_lo; k <= b_hi; ++k) {
+        SharcCore::DecodedInst kd{};
+        SharcCore::decode_word(core.pm[k], kd);
+        switch (kd.kind) {
+        case SharcCore::DK_NOP:
+        case SharcCore::DK_T2:
+        case SharcCore::DK_T5A:
+        case SharcCore::DK_T5B:
+        case SharcCore::DK_T6B:
+        case SharcCore::DK_T17:
+        case SharcCore::DK_T18:
+            break;
+        case SharcCore::DK_T1: {
+            const bool dmd = (kd.sub >> 1) & 1;
+            const bool pmd = kd.sub & 1;
+            const unsigned dmi = kd.a, dmm = kd.b;
+            const unsigned pmi = 8u + kd.d, pmm = 8u + kd.e;
+            const bool p1 = (simd_mode != 0);
+            rec_acc(dmi, cur[dmi], dmd, p1);
+            rec_acc(pmi, cur[pmi], pmd, p1);
+            cur[dmi].add_m(dmm); ptr_m_mask[dmi] |= 1u << dmm;
+            cur[pmi].add_m(pmm); ptr_m_mask[pmi] |= 1u << pmm;
+            break;
+        }
+        case SharcCore::DK_T3: {
+            const unsigned ia = kd.a + (((kd.sub >> 1) & 1) ? 8u : 0u);
+            const unsigned ma = kd.b + (((kd.sub >> 1) & 1) ? 8u : 0u);
+            const bool u_bit = (kd.sub >> 2) & 1;
+            const bool d = kd.sub & 1;
+            const unsigned ureg = kd.d;
+            if (ureg == 0x6Bu) { ptr_ok[ia] = false; circ_safe[ia] = false; break; }
+            const bool is_dreg = ((ureg >> 4) & 7u) == 0u;
+            LinOff eo = cur[ia];
+            if (!u_bit) { eo.add_m(ma); circ_safe[ia] = false; }
+            rec_acc(ia, eo, d, is_dreg && (simd_mode != 0));
+            if (u_bit) { cur[ia].add_m(ma); ptr_m_mask[ia] |= 1u << ma; }
+            break;
+        }
+        case SharcCore::DK_T4A: {
+            const unsigned ia = kd.a + (((kd.sub >> 2) & 1) ? 8u : 0u);
+            const bool d = (kd.sub >> 1) & 1;
+            const bool u = kd.sub & 1;
+            const std::int32_t data6 = kd.c;
+            const std::int32_t off = (data6 & 0x20) ? data6 - 0x40 : data6;
+            LinOff eo = cur[ia];
+            if (!u) { eo.add_const(off); circ_safe[ia] = false; }
+            rec_acc(ia, eo, d, (simd_mode != 0));
+            if (u) cur[ia].add_const(off);
+            break;
+        }
+        case SharcCore::DK_T6A: {
+            const unsigned ia = kd.a + (((kd.sub >> 1) & 1) ? 8u : 0u);
+            const unsigned ma = kd.b + (((kd.sub >> 1) & 1) ? 8u : 0u);
+            const bool d = kd.sub & 1;
+            rec_acc(ia, cur[ia], d, (simd_mode != 0));
+            cur[ia].add_m(ma); ptr_m_mask[ia] |= 1u << ma;
+            break;
+        }
+        case SharcCore::DK_T14: {
+            const bool d = kd.sub & 1;
+            const unsigned ureg = kd.a;
+            const std::uint32_t addr = static_cast<std::uint32_t>(kd.raw);
+            ++plan.dm_acc_count;
+            has_const_acc = true;
+            if (ureg == 0x6Bu || addr < SharcCore::kRamBase || addr >= SharcCore::kMemWords) {
+                const_ok = false; break;
+            }
+            const bool is_dreg = ((ureg >> 4) & 7u) == 0u;
+            const std::uint32_t hi = (is_dreg && simd_mode != 0) ? (addr + 1u) : addr;
+            if (hi >= SharcCore::kMemWords) { const_ok = false; break; }
+            if (d) {
+                if (addr < const_wr_lo) const_wr_lo = addr;
+                if (hi > const_wr_hi) const_wr_hi = hi;
+            }
+            break;
+        }
+        case SharcCore::DK_T15A: {
+            const unsigned ia = kd.a + (((kd.sub >> 1) & 1) ? 8u : 0u);
+            const bool d = kd.sub & 1;
+            const unsigned ureg = kd.b;
+            const std::int32_t soff = static_cast<std::int32_t>(static_cast<std::uint32_t>(kd.raw));
+            circ_safe[ia] = false;
+            if (ureg == 0x6Bu || soff < -0x10000 || soff > 0x10000) {
+                ptr_ok[ia] = false; break;
+            }
+            const bool is_dreg = ((ureg >> 4) & 7u) == 0u;
+            LinOff eo = cur[ia];
+            eo.add_const(soff);
+            rec_acc(ia, eo, d, is_dreg && (simd_mode != 0));
+            break;
+        }
+        default:
+            for (unsigned r = 0; r < 16u; ++r) { ptr_ok[r] = false; circ_safe[r] = false; }
+            const_ok = false;
+            break;
+        }
+    }
+    auto build_lin_ptr = [&](unsigned r) -> std::string {
+        const std::string rs = std::to_string(r);
+        const std::string bs = "std::int64_t(q.ireg[" + rs + "])";
+        const std::string d_expr = is_loop ? cur[r].expr() : "0ll";
+        const bool all_const = (d_expr == "0ll");
+        const std::string wrs = has_wr[r] ? "true" : "false";
+        bool has_c_rng = false;
+        std::int64_t lo_c = 0, hi_c = 0;
+        std::vector<const AccInfo*> m_accs;
+        for (const auto& a : acc[r]) {
+            if (a.off.is_const()) {
+                const std::int64_t a_lo = a.off.c;
+                const std::int64_t a_hi = a.off.c + (a.plus1 ? 1ll : 0ll);
+                if (!has_c_rng) { lo_c = a_lo; hi_c = a_hi; has_c_rng = true; }
+                else { if (a_lo < lo_c) lo_c = a_lo; if (a_hi > hi_c) hi_c = a_hi; }
+            } else {
+                m_accs.push_back(&a);
+            }
+        }
+        std::string mn_e = "0ll", mx_e = "0ll";
+        if (!all_const) {
+            const std::string e = "(std::int64_t(iters-1u)*(" + d_expr + "))";
+            mn_e = "(" + e + "<0?" + e + ":0ll)";
+            mx_e = "(" + e + ">0?" + e + ":0ll)";
+        }
+        std::string chk;
+        auto add_term = [&](const std::string& t) {
+            if (!chk.empty()) chk += "&&";
+            chk += t;
+        };
+        if (has_c_rng) {
+            const std::string l = all_const
+                ? "(" + bs + "+(" + std::to_string(lo_c) + "ll))"
+                : "(" + bs + "+(" + std::to_string(lo_c) + "ll)+" + mn_e + ")";
+            const std::string h = all_const
+                ? "(" + bs + "+(" + std::to_string(hi_c) + "ll))"
+                : "(" + bs + "+(" + std::to_string(hi_c) + "ll)+" + mx_e + ")";
+            add_term("lin_span_ok(" + l + "," + h + "," + wrs + ",c->aliased_1k_mask)");
+        }
+        for (const auto* ap : m_accs) {
+            const std::string oe = ap->off.expr();
+            const std::string p1 = ap->plus1 ? "+1ll" : "";
+            const std::string l = all_const
+                ? "(" + bs + "+(" + oe + "))"
+                : "(" + bs + "+(" + oe + ")+" + mn_e + ")";
+            const std::string h = all_const
+                ? "(" + bs + "+(" + oe + ")" + p1 + ")"
+                : "(" + bs + "+(" + oe + ")" + p1 + "+" + mx_e + ")";
+            add_term("lin_span_ok(" + l + "," + h + "," + wrs + ",c->aliased_1k_mask)");
+        }
+        return chk.empty() ? "true" : "(" + chk + ")";
+    };
+    std::string base_rc = is_loop ? "(iters<=0x100000u)" : "true";
+    if (has_const_acc && const_ok && const_wr_lo <= const_wr_hi) {
+        base_rc += "&&!aliased_any(c->aliased_1k_mask," + std::to_string(const_wr_lo) + "u," + std::to_string(const_wr_hi) + "u)";
+    }
+    if (plan.can_linear) {
+        plan.lin_raw_cond = base_rc;
+        for (unsigned r = 0; r < 16u; ++r) {
+            if (!used[r] || acc[r].empty() || !ptr_ok[r]) continue;
+            plan.lin_raw_mask |= (1u << r);
+            plan.lin_raw_cond += "&&" + build_lin_ptr(r);
+        }
+        plan.lin_const_ok = has_const_acc && const_ok;
+        plan.can_lin_raw = (plan.lin_raw_mask != 0u || plan.lin_const_ok);
+    }
+    if (want_circ && !writes_lb) {
+        plan.circ_raw_cond = base_rc;
+        for (unsigned r = 0; r < 16u; ++r) {
+            if (!used[r] || acc[r].empty() || !ptr_ok[r]) continue;
+            bool any_p1 = false;
+            for (const auto& a : acc[r]) if (a.plus1) any_p1 = true;
+            const std::string lc = build_lin_ptr(r);
+            plan.circ_raw_mask |= (1u << r);
+            const std::string rs = std::to_string(r);
+            const std::string is_l = "((q.mode1&(1u<<24))==0u||q.lreg[" + rs + "]==0u)";
+            if (!circ_safe[r]) {
+                plan.circ_raw_cond += "&&(" + is_l + "&&" + lc + ")";
+            } else {
+                std::string m_safe = "true";
+                for (unsigned m = 0; m < 16u; ++m) {
+                    if ((ptr_m_mask[r] >> m) & 1u) {
+                        m_safe += "&&(std::uint32_t(q.mreg[" + std::to_string(m) + "]+0x80000u)<0x100000u)";
+                    }
+                }
+                const std::string p1s = any_p1 ? "1ll" : "0ll";
+                const std::string wrs = has_wr[r] ? "true" : "false";
+                const std::string cchk = "circ_buf_ok(q.breg[" + rs + "],q.lreg[" + rs + "],q.ireg[" + rs + "]," +
+                    p1s + ",(" + m_safe + ")," + wrs + ",c->aliased_1k_mask)";
+                plan.circ_raw_cond += "&&(" + is_l + "?" + lc + ":" + cchk + ")";
+            }
+        }
+        plan.circ_const_ok = has_const_acc && const_ok;
+        plan.can_circ_raw = (plan.circ_raw_mask != 0u || plan.circ_const_ok);
+    }
+    return plan;
 }
 
 } // namespace
@@ -1408,13 +1896,39 @@ bool jit_compile(SharcCore& core) {
         }
     }
 
-    // Partition leaders into small chunks (~48 instructions max per chunk) so
-    // hot functions stay within L1i and avoid host register spills.
+    std::size_t chunk_max = 48;
+    if (const char* cm = std::getenv("X32_JIT_CHUNK_MAX"); cm && *cm) {
+        const long v = std::strtol(cm, nullptr, 10);
+        if (v >= 8 && v <= 512) chunk_max = static_cast<std::size_t>(v);
+    }
+    // Pin static_pure_spin loops [target..b0] inside a single chunk so spin_pc
+    // never resets on a cross-chunk return through sharc_jit_run.
+    std::vector<std::uint32_t> spin_pin_end(SharcCore::kMemWords, 0);
+    for (std::uint32_t a : cfg_addrs) {
+        if (!is_leader[a]) continue;
+        SharcCore::DecodedInst di0{};
+        SharcCore::decode_word(core.pm[a], di0);
+        if (is_static_pure_spin(core, in_cfg, loop_end_flag, a, di0)) {
+            const bool is_direct = di0.b & 1;
+            const std::int32_t rel = inl::sign_extend(di0.raw & 0xFFFFFF, 24);
+            const std::uint32_t target = is_direct
+                ? static_cast<std::uint32_t>(di0.raw & 0xFFFFFF)
+                : static_cast<std::uint32_t>(a + rel);
+            if (target <= a && SharcCore::in_ram48(target)) {
+                for (std::uint32_t k = target; k <= a; ++k) {
+                    if (a > spin_pin_end[k]) spin_pin_end[k] = a;
+                }
+            }
+        }
+    }
+    // Partition leaders into small chunks so hot functions stay within L1i
+    // and avoid host register spills.
     std::vector<JChunk> chunks;
     std::vector<std::uint16_t> leader_chunk(SharcCore::kMemWords, 0xFFFFu);
     {
         JChunk cur;
         std::size_t cur_insts = 0;
+        std::uint32_t pin_end = 0;
         for (std::size_t idx = 0; idx < cfg_addrs.size();) {
             const std::uint32_t b0 = cfg_addrs[idx];
             if (!is_leader[b0]) { ++idx; continue; }
@@ -1442,11 +1956,13 @@ bool jit_compile(SharcCore& core) {
             } else {
                 ++idx;
             }
-            if (!cur.leaders.empty() && cur_insts + span > 48) {
+            if (!cur.leaders.empty() && b0 > pin_end && cur_insts + span > chunk_max) {
                 chunks.push_back(std::move(cur));
                 cur = JChunk{};
                 cur_insts = 0;
+                pin_end = 0;
             }
+            if (spin_pin_end[b0] > pin_end) pin_end = spin_pin_end[b0];
             const std::uint16_t cid = static_cast<std::uint16_t>(chunks.size());
             leader_chunk[b0] = cid;
             cur.leaders.push_back(b0);
@@ -1468,6 +1984,7 @@ bool jit_compile(SharcCore& core) {
     std::uint64_t h1 = 14695981039346656037ull;
     std::uint64_t h2 = 0x517CC1B727220A95ull;
     fnv1a_mix(h1, h2, compute_abi_tag());
+    fnv1a_mix(h1, h2, chunk_max);
     fnv1a_mix(h1, h2, cfg_addrs.size());
     fnv1a_mix(h1, h2, has_t13a ? 1u : 0u);
     for (std::uint32_t a : cfg_addrs) {
@@ -1569,16 +2086,35 @@ bool jit_compile(SharcCore& core) {
             tu_src[ti] += "#define X32_JIT_DYLIB 1\n";
             tu_src[ti] += "#ifdef _WIN32\n#define X32_JIT_LOCAL\n#else\n"
                           "#define X32_JIT_LOCAL __attribute__((visibility(\"hidden\")))\n#endif\n";
+            tu_src[ti] += "#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 15)\n"
+                          "#define X32_MUSTTAIL [[gnu::musttail]]\n"
+                          "#else\n#define X32_MUSTTAIL\n#endif\n";
             tu_src[ti] += "#include \"dsp/sharc_ops_inl.h\"\n";
             tu_src[ti] += "using namespace x32::dsp;\n";
             tu_src[ti] += "using namespace x32::dsp::inl;\n\n";
+            char dbuf[160];
+            for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+                std::snprintf(dbuf, sizeof(dbuf),
+                              "extern \"C\" X32_JIT_LOCAL std::uint64_t sharc_chunk_%zu(SharcCore* __restrict,std::uint64_t,std::uint64_t);\n",
+                              ci);
+                tu_src[ti] += dbuf;
+            }
+            tu_src[ti] += "\n";
         }
 
         auto emit_goto = [&](std::string& o, std::uint32_t target, std::uint16_t cur_cid) {
-            char gb[128];
-            if (SharcCore::in_ram48(target) && in_cfg[target] && is_leader[target] &&
-                leader_chunk[target] == cur_cid) {
-                std::snprintf(gb, sizeof(gb), "if(__builtin_expect(done<budget,1))goto B_%06x;return done;\n", target);
+            char gb[256];
+            if (SharcCore::in_ram48(target) && in_cfg[target] && is_leader[target]) {
+                const std::uint16_t tid = leader_chunk[target];
+                if (tid == cur_cid) {
+                    std::snprintf(gb, sizeof(gb), "if(__builtin_expect(done<budget,1))goto B_%06x;return done;\n", target);
+                } else if (tid != 0xFFFFu) {
+                    std::snprintf(gb, sizeof(gb),
+                                  "if(__builtin_expect(done<budget,1)){X32_MUSTTAIL return sharc_chunk_%u(c,done,budget);}return done;\n",
+                                  static_cast<unsigned>(tid));
+                } else {
+                    std::snprintf(gb, sizeof(gb), "return done;\n");
+                }
             } else {
                 std::snprintf(gb, sizeof(gb), "return done;\n");
             }
@@ -1663,31 +2199,118 @@ bool jit_compile(SharcCore& core) {
                                       "const std::uint32_t total=lcnt?lcnt:1u;\n"
                                       "const std::uint64_t avail=(budget>done)?((budget-done)/%uu):0u;\n"
                                       "const std::uint32_t iters=static_cast<std::uint32_t>(total<avail?total:avail);\n"
-                                      "if(__builtin_expect(iters>0u,1)){\n"
-                                      "for(std::uint32_t it=0;it<iters;++it){\n",
+                                      "if(__builtin_expect(iters>0u,1)){\n",
                                       llen);
                         code += b;
-                        if (reads_cnt) {
-                            code += "c->loops.back().count=total-it;\n";
-                        }
+                        g_use = RegUse{};
+                        std::string body, pre, win_init, post;
                         for (std::uint32_t k = b0; k <= lend; ++k) {
                             SharcCore::DecodedInst kd{};
                             SharcCore::decode_word(core.pm[k], kd);
-                            EmitCtx ectx{true, simd_mode, merged_fl[k - b0] != 0};
-                            emit_inline_inst(code, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
-                            code += "\n";
+                            EmitCtx ectx{true, simd_mode, merged_fl[k - b0]};
+                            emit_inline_inst(body, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
+                            body += "\n";
                         }
-                        if (has_t13a) {
-                            std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
-                            code += b;
+                        const bool cached = cache_regs(body, pre, win_init, post);
+                        if (cached) code += "{" + pre;
+                        RawMemPlan plan;
+                        if (cached && llen <= 64) {
+                            plan = analyze_raw_mem(core, b0, lend, simd_mode, body, true, llen <= 24);
+                        }
+                        auto emit_fast_body = [&](std::uint32_t rmask, bool cok, bool do_lin) -> std::string {
+                            RegUse saved_use = g_use;
+                            std::string fb, dp, dw, dpost;
+                            for (std::uint32_t k = b0; k <= lend; ++k) {
+                                SharcCore::DecodedInst kd{};
+                                SharcCore::decode_word(core.pm[k], kd);
+                                EmitCtx ectx{true, simd_mode, merged_fl[k - b0], rmask, cok};
+                                emit_inline_inst(fb, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
+                                fb += "\n";
+                            }
+                            cache_regs(fb, dp, dw, dpost);
+                            g_use = saved_use;
+                            if (do_lin) replace_all(fb, "post_mod_fast(q,", "post_mod_lin(q,");
+                            return fb;
+                        };
+                        if (plan.can_linear) {
+                            std::string fast_body = emit_fast_body(plan.lin_raw_mask, plan.lin_const_ok, true);
+                            if (plan.can_lin_raw) {
+                                code += "if(__builtin_expect((" + plan.lin_cond + ")&&(" + plan.lin_raw_cond + "),1)){\n";
+                            } else {
+                                code += "if(__builtin_expect(" + plan.lin_cond + ",1)){\n";
+                            }
+                            code += "for(std::uint32_t it=0;it<iters;++it){\n";
+                            if (reads_cnt) code += "c->loops.back().count=total-it;\n";
+                            code += fast_body;
+                            if (has_t13a) {
+                                std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
+                                code += b;
+                            } else {
+                                code += "}\n";
+                            }
+                            if (plan.can_circ_raw) {
+                                std::string circ_body = emit_fast_body(plan.circ_raw_mask, plan.circ_const_ok, false);
+                                code += "}else{\n" + win_init + "\n";
+                                code += "if(__builtin_expect(" + plan.circ_raw_cond + ",1)){\n";
+                                code += "for(std::uint32_t it=0;it<iters;++it){\n";
+                                if (reads_cnt) code += "c->loops.back().count=total-it;\n";
+                                code += circ_body;
+                                if (has_t13a) {
+                                    std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
+                                    code += b;
+                                } else {
+                                    code += "}\n";
+                                }
+                                code += "}else{\n";
+                                code += "for(std::uint32_t it=0;it<iters;++it){\n";
+                                if (reads_cnt) code += "c->loops.back().count=total-it;\n";
+                                code += body;
+                                if (has_t13a) {
+                                    std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
+                                    code += b;
+                                } else {
+                                    code += "}\n";
+                                }
+                                code += "}\n}\n";
+                            } else {
+                                code += "}else{\n" + win_init + "\n";
+                                code += "for(std::uint32_t it=0;it<iters;++it){\n";
+                                if (reads_cnt) code += "c->loops.back().count=total-it;\n";
+                                code += body;
+                                if (has_t13a) {
+                                    std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
+                                    code += b;
+                                } else {
+                                    code += "}\n";
+                                }
+                                code += "}\n";
+                            }
+                            if (cached) code += post + "}\n";
+                            if (!has_t13a) {
+                                std::snprintf(b, sizeof(b), "c->steps+=static_cast<std::uint64_t>(iters)*%uu;\n", llen);
+                                code += b;
+                            }
                         } else {
-                            code += "}\n";
-                            std::snprintf(b, sizeof(b), "c->steps+=static_cast<std::uint64_t>(iters)*%uu;\n", llen);
-                            code += b;
+                            if (cached) code += win_init + "\n";
+                            code += "for(std::uint32_t it=0;it<iters;++it){\n";
+                            if (reads_cnt) {
+                                code += "c->loops.back().count=total-it;\n";
+                            }
+                            code += body;
+                            if (has_t13a) {
+                                std::snprintf(b, sizeof(b), "c->steps+=%uu;}\n", llen);
+                                code += b;
+                                if (cached) code += post + "}\n";
+                            } else {
+                                code += "}\n";
+                                if (cached) code += post + "}\n";
+                                std::snprintf(b, sizeof(b), "c->steps+=static_cast<std::uint64_t>(iters)*%uu;\n", llen);
+                                code += b;
+                            }
                         }
                         std::snprintf(b, sizeof(b),
                                       "done+=static_cast<std::uint64_t>(iters)*%uu;\n"
-                                      "if(iters==total){c->pc=0x%xu;c->jit_cb->jit_pop_loop(c);\n",
+                                      "if(iters==total){c->pc=0x%xu;jit_pop_loop_inline(*c);\n",
                                       llen, lend + 1);
                         code += b;
                         emit_goto(code, lend + 1, cur_cid);
@@ -1734,12 +2357,40 @@ bool jit_compile(SharcCore& core) {
                     const auto fl = compute_block_flag_liveness(core, b0, b1, has_t13a);
 
                     auto emit_block_body = [&](bool fast_imdw0, int simd_mode) {
+                        g_use = RegUse{};
+                        std::string body, pre, win_init, post;
                         for (std::uint32_t k = b0; k <= b1; ++k) {
                             SharcCore::DecodedInst kd{};
                             SharcCore::decode_word(core.pm[k], kd);
-                            EmitCtx ectx{fast_imdw0, simd_mode, fl[k - b0] != 0};
-                            emit_inline_inst(code, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
-                            code += "\n";
+                            EmitCtx ectx{fast_imdw0, simd_mode, fl[k - b0]};
+                            emit_inline_inst(body, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
+                            body += "\n";
+                        }
+                        if (cache_regs(body, pre, win_init, post)) {
+                            RawMemPlan plan;
+                            if (len >= 4u && len <= 64u) {
+                                plan = analyze_raw_mem(core, b0, b1, simd_mode, body, false, false);
+                            }
+                            if (plan.can_linear && plan.can_lin_raw && plan.dm_acc_count >= 4u) {
+                                RegUse saved_use = g_use;
+                                std::string fb, dp, dw, dpost;
+                                for (std::uint32_t k = b0; k <= b1; ++k) {
+                                    SharcCore::DecodedInst kd{};
+                                    SharcCore::decode_word(core.pm[k], kd);
+                                    EmitCtx ectx{fast_imdw0, simd_mode, fl[k - b0], plan.lin_raw_mask, plan.lin_const_ok};
+                                    emit_inline_inst(fb, k, kd, has_t13a, static_cast<int>(k - b0), ectx);
+                                    fb += "\n";
+                                }
+                                cache_regs(fb, dp, dw, dpost);
+                                g_use = saved_use;
+                                replace_all(fb, "post_mod_fast(q,", "post_mod_lin(q,");
+                                code += "{" + pre + "if(__builtin_expect((" + plan.lin_cond + ")&&(" + plan.lin_raw_cond + "),1)){\n" +
+                                        fb + "}else{\n" + win_init + "\n" + body + "}\n" + post + "}\n";
+                            } else {
+                                code += "{" + pre + win_init + body + post + "}\n";
+                            }
+                        } else {
+                            code += body;
                         }
                         std::snprintf(b, sizeof(b), "done+=%u;c->steps+=%u;c->pc=0x%xu;\n",
                                       len, len, b1 + 1);
@@ -1759,7 +2410,7 @@ bool jit_compile(SharcCore& core) {
                     code += b;
                     if (!block_simd) {
                         emit_block_body(true, 0);
-                    } else if (len >= 3 && len <= 48) {
+                    } else if (len >= 3 && len <= 96) {
                         code += "if(__builtin_expect(!c->simd(),1)){\n";
                         emit_block_body(true, 0);
                         code += "}else{\n";
@@ -1786,14 +2437,14 @@ bool jit_compile(SharcCore& core) {
                                   "c->pc=0x%xu;if(c->jit_cb->jit_step_one(c)!=SharcCore::Result::ok)return done;++done;goto dispatch;}\n",
                                   b0, b0, b0);
                     code += b;
-                    EmitCtx ectx{false, -1, true};
+                    EmitCtx ectx{false, -1, kFlagAll};
                     emit_inline_inst(code, b0, di0, has_t13a, 0, ectx);
                     std::snprintf(b, sizeof(b),
                                   "++done;++c->steps;\n"
                                   "if(!c->loops.empty()&&c->loops.back().end==0x%xu){\n"
                                   "auto& lp=c->loops.back();\n"
                                   "if(lp.count>1){--lp.count;c->pc=lp.pcs<c->pcstack.size()?c->pcstack[lp.pcs]:lp.start;}\n"
-                                  "else{c->pc=0x%xu;c->jit_cb->jit_pop_loop(c);}\n"
+                                  "else{c->pc=0x%xu;jit_pop_loop_inline(*c);}\n"
                                   "}else{c->pc=0x%xu;}\ngoto dispatch;\n",
                                   b0, b0 + 1, b0 + 1);
                     code += b;
@@ -1896,7 +2547,7 @@ bool jit_compile(SharcCore& core) {
                             code += b;
                         }
                         if (has_t13a) code += "c->astat_ring[c->steps&7]=c->astat;";
-                        EmitCtx sctx{false, -1, true};
+                        EmitCtx sctx{false, -1, kFlagAll};
                         emit_inline_inst(code, b0 + 1, di1, has_t13a, 1, sctx);
                         emit_inline_inst(code, b0 + 2, di2, has_t13a, 2, sctx);
                         code += "done+=3;c->steps+=3;\n";
@@ -1951,7 +2602,7 @@ bool jit_compile(SharcCore& core) {
                     if ((di0.raw & 0x7FFFFFull) != 0) {
                         std::snprintf(b, sizeof(b), "if(%s){", e_bit ? "!take" : "take");
                         code += b;
-                        emit_compute(code, false, di0.raw, b0, true);
+                        emit_compute(code, false, di0.raw, b0, kFlagAll);
                         code += "}";
                     }
                     code += "if(take){";
@@ -1961,7 +2612,7 @@ bool jit_compile(SharcCore& core) {
                             code += b;
                         }
                         if (has_t13a) code += "c->astat_ring[c->steps&7]=c->astat;";
-                        EmitCtx sctx{false, -1, true};
+                        EmitCtx sctx{false, -1, kFlagAll};
                         emit_inline_inst(code, b0 + 1, di1, has_t13a, 1, sctx);
                         emit_inline_inst(code, b0 + 2, di2, has_t13a, 2, sctx);
                         code += "done+=3;c->steps+=3;c->pc=target;\n";
@@ -1979,10 +2630,10 @@ bool jit_compile(SharcCore& core) {
                     code += b;
                     emit_goto(code, b0 + 1, cur_cid);
                     code += "}}\n";
-                } else if (di0.kind == SharcCore::DK_T11 && !loop_end_flag[b0] &&
-                           !((di0.b >> 3) & 1)) {
-                    // RTS (conditional/unconditional, optional parallel compute, optional DB)
+                } else if (di0.kind == SharcCore::DK_T11 && !loop_end_flag[b0]) {
+                    // RTS / RTI (conditional/unconditional, optional parallel compute, optional DB)
                     const unsigned cond = di0.a;
+                    const bool is_rti = (di0.b >> 3) & 1;
                     const bool is_db = (di0.b >> 2) & 1;
                     const bool e_bit = (di0.b >> 1) & 1;
                     SharcCore::DecodedInst di1{}, di2{};
@@ -2008,7 +2659,7 @@ bool jit_compile(SharcCore& core) {
                     if ((di0.raw & 0x7FFFFFull) != 0) {
                         std::snprintf(b, sizeof(b), "if(%s){", e_bit ? "!take" : "take");
                         code += b;
-                        emit_compute(code, false, di0.raw, b0, true);
+                        emit_compute(code, false, di0.raw, b0, kFlagAll);
                         code += "}";
                     }
                     std::snprintf(b, sizeof(b),
@@ -2017,15 +2668,25 @@ bool jit_compile(SharcCore& core) {
                                   "uint32_t ret=c->pcstack.back();c->pcstack.pop_back();",
                                   b0);
                     code += b;
+                    if (is_rti) {
+                        code += "if(c->irq_depth>0)--c->irq_depth;";
+                    }
                     if (is_db) {
                         if (has_t13a) code += "c->astat_ring[c->steps&7]=c->astat;";
-                        EmitCtx sctx{false, -1, true};
+                        EmitCtx sctx{false, -1, kFlagAll};
                         emit_inline_inst(code, b0 + 1, di1, has_t13a, 1, sctx);
                         emit_inline_inst(code, b0 + 2, di2, has_t13a, 2, sctx);
-                        code += "done+=3;c->steps+=3;c->pc=ret;goto dispatch;\n";
+                        code += "done+=3;c->steps+=3;c->pc=ret;";
+                        if (is_rti) code += "if(!c->delay_stack.empty())c->delay_stack.pop_back();";
+                        code += "goto dispatch;\n";
                     } else {
                         if (has_t13a) code += "c->astat_ring[c->steps&7]=c->astat;";
-                        code += "++done;++c->steps;c->flush_step=c->steps;c->pc=ret;goto dispatch;\n";
+                        code += "++done;++c->steps;c->flush_step=c->steps;c->pc=ret;";
+                        if (is_rti) {
+                            code += "if(!c->delay_stack.empty()){auto dc=c->delay_stack.back();c->delay_stack.pop_back();"
+                                    "if(__builtin_expect(dc.slots!=0,0)){c->delay_slots=dc.slots;c->delay_target=dc.target;return done;}}";
+                        }
+                        code += "goto dispatch;\n";
                     }
                     code += "}else{";
                     if (has_t13a) code += "c->astat_ring[c->steps&7]=c->astat;";
@@ -2201,8 +2862,12 @@ bool jit_compile(SharcCore& core) {
             }
             sources[i].clear();
             sources[i].shrink_to_fit();
+            const char* jit_opt = std::getenv("X32_JIT_OPT");
+            std::string opt_flag = (jit_opt && *jit_opt) ? jit_opt : "-O2";
             procs[i] = spawn_win({
-                cxx, "-O3", "-fno-math-errno", "-fno-trapping-math",
+                cxx, opt_flag, "-fno-plt", "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off",
                 "-march=native", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-w",
                 // Win64 aligns the stack to 16 bytes only, and GCC spills 32-byte AVX registers to it.
                 "-Wa,-muse-unaligned-vector-move",
@@ -2262,10 +2927,14 @@ bool jit_compile(SharcCore& core) {
             }
             sources[i].clear();
             sources[i].shrink_to_fit();
+            const char* jit_opt = std::getenv("X32_JIT_OPT");
+            std::string opt_flag = (jit_opt && *jit_opt) ? jit_opt : "-O2";
             std::vector<std::string> cargs = {
-                cxx, "-O3", "-fno-math-errno", "-fno-trapping-math",
+                cxx, opt_flag, "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off",
 #if !defined(__APPLE__) && (defined(__x86_64__) || defined(_M_X64))
-                "-march=native",
+                "-march=native", "-fno-plt",
 #endif
                 "-std=c++20", "-fPIC", "-fno-exceptions", "-fno-rtti", "-w",
                 "-I", inc_s, "-c", cpp_paths[i], "-o", obj_paths[i]

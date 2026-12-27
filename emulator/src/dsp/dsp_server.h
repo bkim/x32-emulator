@@ -26,6 +26,8 @@ struct DspServerOptions {
     unsigned aes50_control_channels = 16;
     bool xusb = false;              // Emulate Behringer X-USB 32x32 expansion card on host PipeWire
     std::string xusb_name = "alsa_xusb.usb-BEHRINGER_X-USB-00"; // PipeWire base node name prefix
+    std::string card_bridge_spec;   // "tcp:HOST:PORT" 32x32 card PCM bridge (Dante/MADI/ADAT/WSG/etc.)
+    std::string xlive_dir;          // Directory for X-LIVE / DN32-LIVE 32-ch WAV session rec/play
     bool verbose = false;
 };
 

@@ -76,6 +76,7 @@ void SharcCore::reset() {
     is_code.assign(kMemWords, 0);
     pm_page_valid.assign(kNumPages, 0);
     dm_page_aliased.assign(kNumPages, 0);
+    std::memset(aliased_1k_mask, 0, sizeof(aliased_1k_mask));
     decode_cache.assign(kDecodeEnd - kDecodeBase, DecodedInst{});
     if (!sdram.empty()) std::fill(sdram.begin(), sdram.end(), 0);
     ext_dm.clear();
@@ -203,6 +204,11 @@ void SharcCore::sync_pm_page(std::uint32_t page) const {
     for (std::uint32_t dp = dm_lo >> kPageShift; dp <= (dm_hi >> kPageShift);
          ++dp) {
         dm_page_aliased[dp] = 1;
+        const std::uint32_t p_lo = dp << kPageShift;
+        if (p_lo >= kRamBase && p_lo < kMemWords) {
+            const std::uint32_t b = (p_lo - kRamBase) >> 10;
+            aliased_1k_mask[b >> 6] |= 1ull << (b & 63u);
+        }
     }
 
     // Copy overlapping 32-bit DM words into an aligned local byte buffer (TBAA-safe).
@@ -293,6 +299,11 @@ void SharcCore::ram_write48(std::uint32_t n, std::uint64_t w) {
     for (std::uint32_t dp = dm_lo >> kPageShift; dp <= (dm_hi >> kPageShift);
          ++dp) {
         dm_page_aliased[dp] = 1;
+        const std::uint32_t p_lo = dp << kPageShift;
+        if (p_lo >= kRamBase && p_lo < kMemWords) {
+            const std::uint32_t b = (p_lo - kRamBase) >> 10;
+            aliased_1k_mask[b >> 6] |= 1ull << (b & 63u);
+        }
     }
     if (n >= kDecodeBase && n < kDecodeEnd) {
         decode_cache[n - kDecodeBase].kind = DK_INVALID;
@@ -738,20 +749,41 @@ void SharcCore::run_ep_dma(std::uint32_t dmac, std::uint32_t cp) {
     const bool dlm = (dmac & (1u << 9)) != 0;
     if (sdram.empty()) sdram.assign(kSdramWords, 0);
 
+    const bool fast_mem = !debug_active() && imdw == 0u;
+    std::uint32_t* __restrict dm_ptr = dm.data();
+    std::uint32_t* __restrict sd_ptr = sdram.data();
+    const std::uint8_t* __restrict aliased_ptr = dm_page_aliased.data();
+    auto fast_rd = [&](std::uint32_t a) -> std::uint32_t {
+        if (__builtin_expect(fast_mem && (a - kRamBase) < (kMemWords - kRamBase), 1)) {
+            return dm_ptr[a];
+        }
+        return read_dm(a);
+    };
+    auto fast_wr = [&](std::uint32_t a, std::uint32_t v) {
+        if (__builtin_expect(fast_mem && (a - kRamBase) < (kMemWords - kRamBase), 1)) {
+            dm_ptr[a] = v;
+            if (__builtin_expect(inl::aliased_word(aliased_1k_mask, a) && aliased_ptr[a >> kPageShift], 0)) {
+                invalidate_pm_for_dm(a);
+            }
+            return;
+        }
+        write_dm(a, v);
+    };
+
     for (unsigned chain = 0; chain < 64 && cp != 0; ++chain) {
         const std::uint32_t tcb_end = 0x80000u | (cp & 0x7FFFFu);
         if (tcb_end < 9) break;
         const std::uint32_t base = tcb_end - 9;
-        const std::uint32_t next_cp = read_dm(base + 0) & 0x7FFFFu;
-        const std::uint32_t l = read_dm(base + 1);
-        const std::uint32_t b = read_dm(base + 2);
-        const std::uint32_t tp = read_dm(base + 3);
-        const std::uint32_t tc = read_dm(base + 4);
-        const std::int32_t em = static_cast<std::int32_t>(read_dm(base + 5));
-        const std::uint32_t ei = read_dm(base + 6);
-        const std::uint32_t ic = read_dm(base + 7);
-        const std::int32_t im = static_cast<std::int32_t>(read_dm(base + 8));
-        const std::uint32_t ii = read_dm(base + 9);
+        const std::uint32_t next_cp = fast_rd(base + 0) & 0x7FFFFu;
+        const std::uint32_t l = fast_rd(base + 1);
+        const std::uint32_t b = fast_rd(base + 2);
+        const std::uint32_t tp = fast_rd(base + 3);
+        const std::uint32_t tc = fast_rd(base + 4);
+        const std::int32_t em = static_cast<std::int32_t>(fast_rd(base + 5));
+        const std::uint32_t ei = fast_rd(base + 6);
+        const std::uint32_t ic = fast_rd(base + 7);
+        const std::int32_t im = static_cast<std::int32_t>(fast_rd(base + 8));
+        const std::uint32_t ii = fast_rd(base + 9);
 
         if (dlm && l > 0 && tc > 0 && ic > 0 &&
             b >= kSdramBase && b < kSdramBase + kSdramWords) {
@@ -759,24 +791,118 @@ void SharcCore::run_ep_dma(std::uint32_t dmac, std::uint32_t cp) {
             const std::int64_t l64 = static_cast<std::int64_t>(l);
             const std::int64_t ei_rel =
                 static_cast<std::int64_t>(ei) - static_cast<std::int64_t>(b);
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                const std::int32_t tap_off = static_cast<std::int32_t>(read_dm(tp + t));
-                for (std::uint32_t k = 0; k < ic; ++k) {
-                    std::int64_t pos =
-                        (ei_rel + static_cast<std::int64_t>(tap_off) +
-                         static_cast<std::int64_t>(k) * static_cast<std::int64_t>(em)) %
-                        l64;
-                    if (pos < 0) pos += l64;
-                    const std::uint32_t ext_addr = b + static_cast<std::uint32_t>(pos);
-                    if (ext_addr >= kSdramBase && ext_addr < kSdramBase + kSdramWords) {
-                        if (tran_write) {
-                            sdram[ext_addr - kSdramBase] = read_dm(in_idx);
-                        } else {
-                            write_dm(in_idx, sdram[ext_addr - kSdramBase]);
+            const std::uint64_t b_off = b - kSdramBase;
+            const bool sd_full_in_bounds = (b_off + l <= kSdramWords);
+            const bool step_unit = (em > -static_cast<std::int64_t>(l) &&
+                                    em < static_cast<std::int64_t>(l));
+            const std::int64_t in_end_signed =
+                static_cast<std::int64_t>(ii) +
+                static_cast<std::int64_t>(static_cast<std::uint64_t>(ic) * tc - 1u) * static_cast<std::int64_t>(im);
+            const bool in_full_ram =
+                fast_mem &&
+                (im >= 0
+                    ? (ii >= kRamBase && in_end_signed < static_cast<std::int64_t>(kMemWords))
+                    : (ii < kMemWords && in_end_signed >= static_cast<std::int64_t>(kRamBase)));
+
+            if (sd_full_in_bounds && step_unit && in_full_ram) {
+                std::uint32_t* __restrict sb = sd_ptr + b_off;
+                if (im == 1 && em == 1) {
+                    for (std::uint32_t t = 0; t < tc; ++t) {
+                        const std::int32_t tap_off = static_cast<std::int32_t>(fast_rd(tp + t));
+                        std::int64_t pos = (ei_rel + static_cast<std::int64_t>(tap_off)) % l64;
+                        if (pos < 0) pos += l64;
+                        std::uint32_t p = static_cast<std::uint32_t>(pos);
+                        std::uint32_t rem = ic;
+                        while (rem > 0) {
+                            const std::uint32_t chunk = std::min(rem, l - p);
+                            if (tran_write) {
+                                std::memcpy(sb + p, dm_ptr + in_idx, chunk * 4u);
+                            } else {
+                                std::memcpy(dm_ptr + in_idx, sb + p, chunk * 4u);
+                                if (__builtin_expect(inl::aliased_any(aliased_1k_mask, in_idx, in_idx + chunk - 1u), 0)) {
+                                    const std::uint32_t pg0 = in_idx >> kPageShift;
+                                    const std::uint32_t pg1 = (in_idx + chunk - 1u) >> kPageShift;
+                                    for (std::uint32_t pg = pg0; pg <= pg1; ++pg) {
+                                        if (__builtin_expect(aliased_ptr[pg], 0)) {
+                                            const std::uint32_t lo = std::max(in_idx, pg << kPageShift);
+                                            const std::uint32_t hi = std::min(in_idx + chunk, (pg + 1u) << kPageShift);
+                                            for (std::uint32_t a = lo; a < hi; ++a) invalidate_pm_for_dm(a);
+                                        }
+                                    }
+                                }
+                            }
+                            in_idx += chunk;
+                            p += chunk;
+                            if (p >= l) p -= l;
+                            rem -= chunk;
                         }
                     }
-                    in_idx = static_cast<std::uint32_t>(
-                        static_cast<std::int32_t>(in_idx) + im);
+                } else {
+                    for (std::uint32_t t = 0; t < tc; ++t) {
+                        const std::int32_t tap_off = static_cast<std::int32_t>(fast_rd(tp + t));
+                        std::int64_t pos = (ei_rel + static_cast<std::int64_t>(tap_off)) % l64;
+                        if (pos < 0) pos += l64;
+                        std::int64_t p = pos;
+                        if (tran_write) {
+                            for (std::uint32_t k = 0; k < ic; ++k) {
+                                sb[p] = dm_ptr[in_idx];
+                                p += em;
+                                if (p >= l64) p -= l64;
+                                else if (p < 0) p += l64;
+                                in_idx = static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(in_idx) + im);
+                            }
+                        } else if (!inl::aliased_any(aliased_1k_mask,
+                                       static_cast<std::uint32_t>(std::min<std::int64_t>(in_idx, in_end_signed)),
+                                       static_cast<std::uint32_t>(std::max<std::int64_t>(in_idx, in_end_signed)))) {
+                            for (std::uint32_t k = 0; k < ic; ++k) {
+                                dm_ptr[in_idx] = sb[p];
+                                p += em;
+                                if (p >= l64) p -= l64;
+                                else if (p < 0) p += l64;
+                                in_idx = static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(in_idx) + im);
+                            }
+                        } else {
+                            for (std::uint32_t k = 0; k < ic; ++k) {
+                                dm_ptr[in_idx] = sb[p];
+                                if (__builtin_expect(inl::aliased_word(aliased_1k_mask, in_idx) && aliased_ptr[in_idx >> kPageShift], 0)) {
+                                    invalidate_pm_for_dm(in_idx);
+                                }
+                                p += em;
+                                if (p >= l64) p -= l64;
+                                else if (p < 0) p += l64;
+                                in_idx = static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(in_idx) + im);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (std::uint32_t t = 0; t < tc; ++t) {
+                    const std::int32_t tap_off = static_cast<std::int32_t>(fast_rd(tp + t));
+                    std::int64_t pos = (ei_rel + static_cast<std::int64_t>(tap_off)) % l64;
+                    if (pos < 0) pos += l64;
+                    for (std::uint32_t k = 0; k < ic; ++k) {
+                        const std::uint32_t ext_addr = b + static_cast<std::uint32_t>(pos);
+                        if (ext_addr >= kSdramBase && ext_addr < kSdramBase + kSdramWords) {
+                            if (tran_write) {
+                                sd_ptr[ext_addr - kSdramBase] = fast_rd(in_idx);
+                            } else {
+                                fast_wr(in_idx, sd_ptr[ext_addr - kSdramBase]);
+                            }
+                        }
+                        if (step_unit) {
+                            pos += em;
+                            if (pos >= l64) pos -= l64;
+                            else if (pos < 0) pos += l64;
+                        } else {
+                            pos = (pos + em) % l64;
+                            if (pos < 0) pos += l64;
+                        }
+                        in_idx = static_cast<std::uint32_t>(
+                            static_cast<std::int32_t>(in_idx) + im);
+                    }
                 }
             }
         }
@@ -789,6 +915,9 @@ void SharcCore::sport_frame() {
     auto* const saved_rd = prof_rd;
     auto* const saved_wr = prof_wr;
     prof_rd = prof_wr = nullptr;
+    const bool fast_mem = !debug_active() && imdw == 0u;
+    std::uint32_t* __restrict dm_ptr = dm.data();
+    const std::uint8_t* __restrict aliased_ptr = dm_page_aliased.data();
     unsigned mask = active_sport_mask;
     while (mask) {
         const unsigned n = static_cast<unsigned>(__builtin_ctz(mask));
@@ -801,24 +930,35 @@ void SharcCore::sport_frame() {
         }
 
         const std::uint32_t base = sport_base(n);
-        const std::uint32_t spctl = dm[base + (n & 1)];
+        const std::uint32_t spctl = dm_ptr[base + (n & 1)];
         const bool tx = (spctl & (1u << 25)) != 0;
         const unsigned words = sport_words[n];
         for (unsigned ch = 0; ch < 2; ++ch) {
             SportDma& d = sport_dma[n][ch];
             if (!d.active) continue;
             for (unsigned w = 0; w < words && d.active; ++w) {
+                const std::uint32_t ii = d.ii;
                 if (tx) {
-                    const std::uint32_t v = read_dm(d.ii);
+                    const std::uint32_t v =
+                        __builtin_expect(fast_mem && (ii - kRamBase) < (kMemWords - kRamBase), 1)
+                            ? dm_ptr[ii]
+                            : read_dm(ii);
                     if (tx_sink) tx_sink(io_ctx, n, ch, w, frames, v);
                 } else {
                     const std::uint32_t v =
                         rx_source ? rx_source(io_ctx, n, ch, w, frames) : 0;
-                    wr_src = 'S';
-                    write_dm(d.ii, v);
-                    wr_src = 'C';
+                    if (__builtin_expect(fast_mem && (ii - kRamBase) < (kMemWords - kRamBase), 1)) {
+                        dm_ptr[ii] = v;
+                        if (__builtin_expect(inl::aliased_word(aliased_1k_mask, ii) && aliased_ptr[ii >> kPageShift], 0)) {
+                            invalidate_pm_for_dm(ii);
+                        }
+                    } else {
+                        wr_src = 'S';
+                        write_dm(ii, v);
+                        wr_src = 'C';
+                    }
                 }
-                d.ii += d.im;
+                d.ii = ii + d.im;
                 if (--d.c != 0) continue;
                 ++d.blocks;
                 const bool pci = d.cp & 0x80000;
@@ -828,15 +968,15 @@ void SharcCore::sport_frame() {
                 }
                 const bool schen = spctl & (1u << (19 + 2 * ch));
                 if (schen && (d.cp & 0x7FFFF)) {
-                    dm[sport_dma_base(n, ch) + 3] = d.cp;
+                    dm_ptr[sport_dma_base(n, ch) + 3] = d.cp;
                     sport_load_tcb(n, ch, d.cp);
                 } else {
                     d.active = false;
                 }
             }
             const std::uint32_t b = sport_dma_base(n, ch);
-            dm[b + 0] = d.ii & 0x7FFFF;
-            dm[b + 2] = d.c;
+            dm_ptr[b + 0] = d.ii & 0x7FFFF;
+            dm_ptr[b + 2] = d.c;
         }
         if (!da.active && !db.active) {
             active_sport_mask &= static_cast<std::uint8_t>(~(1u << n));
@@ -1082,17 +1222,13 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
         alu_flags(v, (w >> 32) != 0, (((x ^ v) & (y ^ v)) >> 31) != 0);
         return v;
     };
-    auto fflags = [&](float v) {
-        st &= ~0x0Fu;
-        if (v == 0.0f) st |= 0x01;
-        if (std::isinf(v)) st |= 0x02;
-        if (std::signbit(v) && v != 0.0f) st |= 0x04;
-    };
     auto set_f = [&](float v) {
-        std::uint32_t u;
-        std::memcpy(&u, &v, 4);
+        const std::uint32_t u = inl::f32_bits(v);
         set_r(u);
-        fflags(v);
+        st &= ~0x0Fu;
+        if (inl::f32_is_zero(u)) st |= 0x01;
+        if (inl::f32_is_inf(u)) st |= 0x02;
+        if (inl::f32_is_neg_nonzero(u)) st |= 0x04;
     };
 
     if (cu >= 6) {
@@ -1124,14 +1260,11 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
             rf[ra] = su;
             rf[rs] = du;
             st &= ~((1u << 6) | (1u << 7) | 0x0Fu);
-            if (std::signbit(prod) && prod != 0.0f) st |= 1u << 6;
-            if (std::isinf(prod)) st |= 1u << 7;
-            if (sum == 0.0f || dif == 0.0f) st |= 0x01u;
-            if (std::isinf(sum) || std::isinf(dif)) st |= 0x02u;
-            if ((std::signbit(sum) && sum != 0.0f) ||
-                (std::signbit(dif) && dif != 0.0f)) {
-                st |= 0x04u;
-            }
+            if (inl::f32_is_neg_nonzero(pu)) st |= 1u << 6;
+            if (inl::f32_is_inf(pu)) st |= 1u << 7;
+            if (inl::f32_is_zero(su) || inl::f32_is_zero(du)) st |= 0x01u;
+            if (inl::f32_is_inf(su) || inl::f32_is_inf(du)) st |= 0x02u;
+            if (inl::f32_is_neg_nonzero(su) || inl::f32_is_neg_nonzero(du)) st |= 0x04u;
             if (__builtin_expect(desc != nullptr, 0)) {
                 char b[96];
                 std::snprintf(b, sizeof(b),
@@ -1208,15 +1341,15 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
             case 0x18: fa = fxa + fya; break;
             case 0x19: fa = fxa - fya; break;
             case 0x1A:
-                fa = std::ldexp(static_cast<float>(static_cast<std::int32_t>(xau)),
-                                static_cast<std::int32_t>(yau));
+                fa = inl::fast_ldexpf(static_cast<float>(static_cast<std::int32_t>(xau)),
+                                      static_cast<std::int32_t>(yau));
                 break;
             case 0x1C: fa = (fxa + fya) * 0.5f; break;
             case 0x1D: fa = fxa < 0 ? -fxa : fxa; break;
             case 0x1E: fa = fxa > fya ? fxa : fya; break;
             case 0x1F: fa = fxa < fya ? fxa : fya; break;
             case 0x1B: {
-                const double q = std::nearbyint(std::ldexp(
+                const double q = std::nearbyint(inl::fast_ldexp(
                     static_cast<double>(fxa), static_cast<std::int32_t>(yau)));
                 fix_ovf = q > 2147483647.0 || q < -2147483648.0;
                 const double cl = q > 2147483647.0 ? 2147483647.0
@@ -1241,16 +1374,16 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
             rf[rm] = pu;
             rf[ra] = au;
             st &= ~((1u << 6) | (1u << 7) | 0x0Fu);
-            if (std::signbit(prod) && prod != 0.0f) st |= 1u << 6;
-            if (std::isinf(prod)) st |= 1u << 7;
+            if (inl::f32_is_neg_nonzero(pu)) st |= 1u << 6;
+            if (inl::f32_is_inf(pu)) st |= 1u << 7;
             if (cop == 0x1B) {
                 if (fix_uv == 0) st |= 0x01u;
                 if (fix_ovf) st |= 0x02u;
                 if (fix_uv & 0x80000000u) st |= 0x04u;
             } else {
-                if (fa == 0.0f) st |= 0x01u;
-                if (std::isinf(fa)) st |= 0x02u;
-                if (std::signbit(fa) && fa != 0.0f) st |= 0x04u;
+                if (inl::f32_is_zero(au)) st |= 0x01u;
+                if (inl::f32_is_inf(au)) st |= 0x02u;
+                if (inl::f32_is_neg_nonzero(au)) st |= 0x04u;
             }
             if (__builtin_expect(desc != nullptr, 0)) {
                 char b[96];
@@ -1932,16 +2065,16 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
         }
         return true;
     case 0xDA:
-        set_f(std::ldexp(static_cast<float>(static_cast<std::int32_t>(x32)),
-                         static_cast<std::int32_t>(y32)));
+        set_f(inl::fast_ldexpf(static_cast<float>(static_cast<std::int32_t>(x32)),
+                               static_cast<std::int32_t>(y32)));
         if (__builtin_expect(desc != nullptr, 0)) {
             char b[48]; std::snprintf(b, sizeof(b), "F%u = FLOAT R%u BY R%u", rn, rx, ry); *desc = b;
         }
         return true;
     case 0xD9:
     case 0xDD: {
-        const double v = std::ldexp(static_cast<double>(fx),
-                                    static_cast<std::int32_t>(y32));
+        const double v = inl::fast_ldexp(static_cast<double>(fx),
+                                         static_cast<std::int32_t>(y32));
         const double q = (op == 0xD9) ? std::nearbyint(v) : std::trunc(v);
         const bool ovf = q > 2147483647.0 || q < -2147483648.0;
         const double c = q > 2147483647.0 ? 2147483647.0
@@ -1977,7 +2110,7 @@ bool SharcCore::compute_lane(std::uint64_t inst, std::string* desc) {
         }
         return true;
     case 0xBD:
-        set_f(std::ldexp(fx, static_cast<std::int32_t>(y32)));
+        set_f(inl::fast_ldexpf(fx, static_cast<std::int32_t>(y32)));
         if (__builtin_expect(desc != nullptr, 0)) {
             char b[48]; std::snprintf(b, sizeof(b), "F%u = SCALB F%u BY R%u", rn, rx, ry); *desc = b;
         }
@@ -2165,34 +2298,44 @@ void SharcCore::raise_interrupt(unsigned vec) {
 
 bool SharcCore::check_interrupts(std::string* trace) {
     if (__builtin_expect(!has_pending_interrupt(), 1)) return false;
-    for (unsigned vec = 0; vec < 32; ++vec) {
-        const int lb = lirptl_bit(vec);
-        bool pending;
-        if (lb >= 0) {
-            pending = (lrptl & (1u << lb)) && (lrptl & (1u << (lb + 10)));
-            if (pending) lrptl &= ~(1u << lb);
-        } else {
-            pending = (irptl & (1u << vec)) && (imask & (1u << vec));
-            if (pending) irptl &= ~(1u << vec);
-        }
-        if (!pending) continue;
-        pcstack.push_back(pc);
-        delay_stack.push_back({delay_slots, delay_target});
-        delay_slots = 0;
-        pc = 0x90000 + vec * 4;
-        flush_step = steps;
-        ++irq_depth;
-        ++interrupts_taken;
-        idle = false;
-        if (__builtin_expect(trace != nullptr, 0)) {
-            char b[96];
-            std::snprintf(b, sizeof(b), "  >>> interrupt vec %u -> %06x",
-                          vec, pc);
-            *trace = b;
-        }
-        return true;
+    const std::uint32_t im = irptl & imask;
+    const std::uint32_t lm = (lrptl & (lrptl >> 10)) & 0x3FFu;
+    unsigned vec = 32u;
+    if (const std::uint32_t m0 = im & 0x0001FFFFu) {
+        vec = static_cast<unsigned>(__builtin_ctz(m0));
+        irptl &= ~(1u << vec);
+    } else if (const std::uint32_t l0 = lm & 0x00FFu) {
+        const unsigned b = static_cast<unsigned>(__builtin_ctz(l0));
+        vec = 17u + b;
+        lrptl &= ~(1u << b);
+    } else if (const std::uint32_t m1 = im & 0x0E000000u) {
+        vec = static_cast<unsigned>(__builtin_ctz(m1));
+        irptl &= ~(1u << vec);
+    } else if (const std::uint32_t l1 = lm & 0x0300u) {
+        const unsigned b = static_cast<unsigned>(__builtin_ctz(l1));
+        vec = 28u + (b - 8u);
+        lrptl &= ~(1u << b);
+    } else if (const std::uint32_t m2 = im & 0xC0000000u) {
+        vec = static_cast<unsigned>(__builtin_ctz(m2));
+        irptl &= ~(1u << vec);
+    } else {
+        return false;
     }
-    return false;
+    pcstack.push_back(pc);
+    delay_stack.push_back({delay_slots, delay_target});
+    delay_slots = 0;
+    pc = 0x90000 + vec * 4;
+    flush_step = steps;
+    ++irq_depth;
+    ++interrupts_taken;
+    idle = false;
+    if (__builtin_expect(trace != nullptr, 0)) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "  >>> interrupt vec %u -> %06x",
+                      vec, pc);
+        *trace = b;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3466,11 +3609,7 @@ void SharcCore::drop_jit() const {
 }
 
 void SharcCore::jit_pop_loop() {
-    if (loops.empty()) return;
-    const std::size_t idx = loops.back().pcs;
-    if (pcstack.size() > idx) pcstack.resize(idx);
-    loops.pop_back();
-    refresh_cond_loop();
+    inl::jit_pop_loop_inline(*this);
 }
 
 SharcCore::Result SharcCore::jit_step_one() {

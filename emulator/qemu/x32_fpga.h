@@ -9,7 +9,8 @@
  * configuration stream on the fly: preamble FFFFFFBDB3, VERIFY_ID (E2) with
  * the 0x41111043 IDCODE and LSC_PROG_INCR_RTI (82) with its frame count.
  * This is transport/configuration interpretation only — no configured logic
- * (audio routing / AES50) is modelled.
+ * (audio routing) is modelled, except the AES50 receive mailboxes through
+ * which the firmware learns what is connected to its two AES50 ports.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -20,6 +21,8 @@
 
 #define TYPE_X32_FPGA "x32-fpga"
 OBJECT_DECLARE_SIMPLE_TYPE(X32FpgaState, X32_FPGA)
+
+#define X32_FPGA_AES50_SLOT_WORDS 0x100
 
 struct X32FpgaState {
     SSIPeripheral parent_obj;

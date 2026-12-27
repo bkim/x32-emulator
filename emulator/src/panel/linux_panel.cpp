@@ -76,6 +76,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
 int run_self_test(const CliOptions& opts) {
   x32::SurfaceClient surf(opts.surface_sock);
   x32::VncClient vnc(opts.vnc_host, opts.vnc_port);
+  vnc.set_count_non_black(true);
   surf.start();
   vnc.start();
 
@@ -252,6 +253,22 @@ TTF_Font* open_best_font(int pt, bool bold = false) {
   }
   for (const char* p : paths_reg) {
     if (TTF_Font* f = TTF_OpenFont(p, pt)) return f;
+  }
+  // Fallback: query fontconfig via fc-match if standard paths are absent.
+  const char* cmd = bold ? "fc-match -f '%{file}' 'sans:bold' 2>/dev/null"
+                         : "fc-match -f '%{file}' 'sans' 2>/dev/null";
+  if (FILE* fp = ::popen(cmd, "r")) {
+    char buf[512]{};
+    if (std::fgets(buf, sizeof(buf), fp)) {
+      std::size_t n = std::strlen(buf);
+      while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+      if (n > 0) {
+        ::pclose(fp);
+        if (TTF_Font* f = TTF_OpenFont(buf, pt)) return f;
+        return nullptr;
+      }
+    }
+    ::pclose(fp);
   }
   return nullptr;
 }
@@ -675,7 +692,13 @@ int main(int argc, char** argv) {
   }
   SDL_Renderer* ren = SDL_CreateRenderer(
       win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-  if (!ren) {
+  bool has_vsync = false;
+  if (ren) {
+    SDL_RendererInfo ri{};
+    if (SDL_GetRendererInfo(ren, &ri) == 0 && (ri.flags & SDL_RENDERER_PRESENTVSYNC)) {
+      has_vsync = true;
+    }
+  } else {
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
   }
   SDL_RenderSetLogicalSize(ren, kWinW, kWinH);
@@ -985,6 +1008,7 @@ int main(int argc, char** argv) {
   int mouse_x = -1;
   int mouse_y = -1;
   bool vnc_mouse_down = false;
+  std::uint8_t vnc_btn_mask = 0;
   std::uint64_t last_vnc_frame = 0;
 
   auto quantize_adc = [](int raw) -> std::uint16_t {
@@ -1028,6 +1052,7 @@ int main(int argc, char** argv) {
   auto last_status_at = std::chrono::steady_clock::time_point{};
   bool last_vnc_conn = false;
   bool last_surf_conn = false;
+  SDL_StartTextInput();
   bool running = true;
   while (running) {
     const auto now = std::chrono::steady_clock::now();
@@ -1041,6 +1066,24 @@ int main(int argc, char** argv) {
     while (SDL_PollEvent(&ev)) {
       if (ev.type == SDL_QUIT) {
         running = false;
+      } else if (ev.type == SDL_WINDOWEVENT &&
+                 ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+        if (vnc_mouse_down) {
+          vnc_mouse_down = false;
+          vnc_btn_mask = 0;
+          vnc.send_pointer_event(0, 0, 0);
+        }
+        if (active_btn >= 0) {
+          buttons[active_btn].pressed = false;
+          surf.send_button(buttons[active_btn].board_id,
+                           buttons[active_btn].code, false);
+          active_btn = -1;
+        }
+        if (active_fader >= 0) {
+          surf.send_fader_touch(faders[active_fader].strip_idx, false);
+          active_fader = -1;
+        }
+        active_enc = -1;
       } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
         const int mx = ev.button.x;
         const int my = ev.button.y;
@@ -1048,8 +1091,8 @@ int main(int argc, char** argv) {
         mouse_y = my;
         if (point_in_rect(mx, my, vnc_rect)) {
           vnc_mouse_down = true;
-          std::uint8_t mask = (ev.button.button == SDL_BUTTON_RIGHT) ? 4 : 1;
-          vnc.send_pointer_event(mask, static_cast<std::uint16_t>(mx - vnc_rect.x),
+          vnc_btn_mask |= (ev.button.button == SDL_BUTTON_RIGHT) ? 4u : 1u;
+          vnc.send_pointer_event(vnc_btn_mask, static_cast<std::uint16_t>(mx - vnc_rect.x),
                                  static_cast<std::uint16_t>(my - vnc_rect.y));
         } else {
           bool hit = false;
@@ -1117,10 +1160,12 @@ int main(int argc, char** argv) {
         mouse_x = mx;
         mouse_y = my;
         if (vnc_mouse_down) {
-          vnc_mouse_down = false;
+          vnc_btn_mask &= static_cast<std::uint8_t>(
+              ~((ev.button.button == SDL_BUTTON_RIGHT) ? 4u : 1u));
+          if (vnc_btn_mask == 0) vnc_mouse_down = false;
           int vx = std::max(0, std::min(799, mx - vnc_rect.x));
           int vy = std::max(0, std::min(479, my - vnc_rect.y));
-          vnc.send_pointer_event(0, static_cast<std::uint16_t>(vx),
+          vnc.send_pointer_event(vnc_btn_mask, static_cast<std::uint16_t>(vx),
                                  static_cast<std::uint16_t>(vy));
         }
         if (active_btn >= 0) {
@@ -1156,7 +1201,7 @@ int main(int argc, char** argv) {
         if (vnc_mouse_down) {
           int vx = std::max(0, std::min(799, mx - vnc_rect.x));
           int vy = std::max(0, std::min(479, my - vnc_rect.y));
-          vnc.send_pointer_event(1, static_cast<std::uint16_t>(vx),
+          vnc.send_pointer_event(vnc_btn_mask, static_cast<std::uint16_t>(vx),
                                  static_cast<std::uint16_t>(vy));
         } else if (active_fader >= 0) {
           update_fader_from_y(active_fader, my, false);
@@ -1184,25 +1229,37 @@ int main(int argc, char** argv) {
         const int my = static_cast<int>(fy);
         mouse_x = mx;
         mouse_y = my;
+        const int wheel_y = (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -ev.wheel.y : ev.wheel.y;
         for (auto& e : encoders) {
-          if (point_in_rect(mx, my, e.rect) && ev.wheel.y != 0) {
+          if (point_in_rect(mx, my, e.rect) && wheel_y != 0) {
             const int mult = (SDL_GetModState() & KMOD_SHIFT) ? 1 : 3;
             const std::int8_t d =
-                static_cast<std::int8_t>((ev.wheel.y > 0 ? 1 : -1) * mult);
+                static_cast<std::int8_t>((wheel_y > 0 ? 1 : -1) * mult);
             e.angle += static_cast<float>(d) * 0.25f;
             surf.send_encoder(e.board_id, e.enc_subcmd, d);
             break;
           }
         }
         for (std::size_t i = 0; i < faders.size(); ++i) {
-          if (point_in_rect(mx, my, faders[i].rect) && ev.wheel.y != 0) {
+          if (point_in_rect(mx, my, faders[i].rect) && wheel_y != 0) {
             const int step = (SDL_GetModState() & KMOD_SHIFT) ? 32 : 128;
-            int next = static_cast<int>(faders[i].adc12) + ev.wheel.y * step;
+            int next = static_cast<int>(faders[i].adc12) + wheel_y * step;
             faders[i].adc12 = quantize_adc(next);
             fader_hold_until[i] =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+            surf.send_fader_touch(faders[i].strip_idx, true);
             surf.send_fader(faders[i].strip_idx, faders[i].adc12);
+            surf.send_fader_touch(faders[i].strip_idx, false);
             break;
+          }
+        }
+      } else if (ev.type == SDL_TEXTINPUT) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(ev.text.text);
+        while (*p) {
+          std::uint32_t ch = *p++;
+          if (ch >= 0x20u && ch <= 0x7Eu) {
+            vnc.send_key_event(true, ch);
+            vnc.send_key_event(false, ch);
           }
         }
       } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
@@ -1219,9 +1276,16 @@ int main(int argc, char** argv) {
             surf.send_button(1, nav_code, ev.type == SDL_KEYDOWN);
           }
         } else {
-          std::uint32_t sym = sdl_key_to_x11_keysym(ev.key.keysym.sym);
-          if (sym != 0) {
-            vnc.send_key_event(ev.type == SDL_KEYDOWN, sym);
+          const SDL_Keycode kc = ev.key.keysym.sym;
+          const bool printable_ascii =
+              (kc >= 0x20 && kc <= 0x7E) &&
+              !(ev.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI));
+          // Printable ASCII is delivered via SDL_TEXTINPUT with proper shift/layout.
+          if (!printable_ascii) {
+            std::uint32_t sym = sdl_key_to_x11_keysym(kc);
+            if (sym != 0) {
+              vnc.send_key_event(ev.type == SDL_KEYDOWN, sym);
+            }
           }
         }
       }
@@ -1381,6 +1445,12 @@ int main(int argc, char** argv) {
     SDL_RenderFillRect(ren, &lcd_bezel);
     SDL_SetRenderDrawColor(ren, 66, 72, 84, 255);
     SDL_RenderDrawRect(ren, &lcd_bezel);
+    {
+      // Reflect hardware UART2 'C' brightness (0x00..0x64) gently on the LCD.
+      const int br = std::clamp<int>(ss.brightness, 0, 100);
+      const Uint8 mod = static_cast<Uint8>(140 + (br * 115) / 100);
+      SDL_SetTextureColorMod(vnc_tex, mod, mod, mod);
+    }
     SDL_RenderCopy(ren, vnc_tex, nullptr, &vnc_rect);
 
     // Encoders with live 13-LED amber rings
@@ -1448,7 +1518,7 @@ int main(int argc, char** argv) {
     txt_xxs.draw("-60", 1604, 520, {155, 162, 175, 255});
 
     SDL_RenderPresent(ren);
-    SDL_Delay(16);
+    if (!has_vsync) SDL_Delay(16);
   }
 
   vnc.stop();

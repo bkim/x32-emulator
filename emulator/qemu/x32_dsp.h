@@ -12,9 +12,7 @@
 #define TYPE_X32_DSP "x32-dsp"
 OBJECT_DECLARE_SIMPLE_TYPE(X32DspState, X32_DSP)
 
-struct X32DspState {
-    SSIPeripheral parent_obj;
-
+typedef struct X32DspChState {
     uint32_t cur_word;  /* TX word being assembled */
     int byte_idx;       /* bytes into the current word */
     uint32_t resp;      /* response word shifted out on the next transfer */
@@ -30,7 +28,16 @@ struct X32DspState {
     uint32_t frame_addr;    /* HDR bits 19:0 */
     uint32_t frame_count;   /* COUNT word */
     uint32_t frame_idx;     /* words consumed in the current frame */
+} X32DspChState;
+
+struct X32DspState {
+    SSIPeripheral parent_obj;
+
+    uint8_t active_cs;      /* 0 = Mix SHARC, 1 = FX SHARC */
+    X32DspChState ch[2];
 };
+
+void x32_dsp_select_cs(uint8_t cs);
 
 /* Live co-simulation UNIX socket bridge (enabled when X32_DSP_SOCK is set). */
 bool x32_dsp_sock_enabled(void);

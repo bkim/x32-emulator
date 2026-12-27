@@ -122,13 +122,14 @@ class SurfaceClient {
 
  private:
   void run_loop();
-  void apply_frame(const Uart2Frame& f);
+  void apply_frame_locked(const Uart2Frame& f);
 
   std::string sock_path_;
   std::atomic<bool> stop_{false};
   std::thread th_;
 
   mutable std::mutex fd_mu_;
+  std::mutex tx_mu_;
   std::intptr_t fd_ = -1;
 
   mutable std::mutex state_mu_;

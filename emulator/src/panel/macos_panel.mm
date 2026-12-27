@@ -81,11 +81,13 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
 int run_self_test(const CliOptions& opts) {
   x32::SurfaceClient surf(opts.surface_sock);
   x32::VncClient vnc(opts.vnc_host, opts.vnc_port);
+  vnc.set_count_non_black(true);
   surf.start();
   vnc.start();
 
+  const auto start_tp = std::chrono::steady_clock::now();
   const auto deadline =
-      std::chrono::steady_clock::now() +
+      start_tp +
       std::chrono::milliseconds(static_cast<int>(opts.timeout_sec * 1000.0));
 
   x32::VncSnapshot vs;
@@ -94,9 +96,12 @@ int run_self_test(const CliOptions& opts) {
   while (std::chrono::steady_clock::now() < deadline) {
     vs = vnc.snapshot(true);
     ss = surf.snapshot();
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
     if (vs.width == 800 && vs.height == 480 && vs.frame_count > 0 &&
         vs.non_black_pixels > 5000 && ss.rx_F > 0 && ss.rx_L > 0 &&
-        ss.rx_M > 0 && ss.rx_D > 0) {
+        ss.rx_M > 0 && ss.rx_D > 0 &&
+        (!ss.scribble[0].name_text.empty() || elapsed_s >= 15.0)) {
       ready = true;
       break;
     }
@@ -109,7 +114,7 @@ int run_self_test(const CliOptions& opts) {
     std::fprintf(stderr,
                  "FAIL: timed out waiting for panel readiness "
                  "(vnc=%dx%d frames=%llu non_black=%zu rx_F=%llu rx_L=%llu "
-                 "rx_M=%llu rx_D=%llu rx_C=%llu rx_frames=%llu connected=%d/%d)\n",
+                 "rx_M=%llu rx_D=%llu rx_C=%llu rx_R=%llu rx_frames=%llu connected=%d/%d)\n",
                  vs.width, vs.height,
                  static_cast<unsigned long long>(vs.frame_count),
                  vs.non_black_pixels,
@@ -118,6 +123,7 @@ int run_self_test(const CliOptions& opts) {
                  static_cast<unsigned long long>(ss.rx_M),
                  static_cast<unsigned long long>(ss.rx_D),
                  static_cast<unsigned long long>(ss.rx_C),
+                 static_cast<unsigned long long>(ss.rx_R),
                  static_cast<unsigned long long>(ss.rx_frames),
                  vs.connected ? 1 : 0, ss.connected ? 1 : 0);
     surf.stop();
@@ -280,6 +286,51 @@ NSColor* scribble_fg_color(std::uint8_t color) {
     CGContextDrawImage(drawCtx, NSRectToCGRect(b), _cachedImg);
   }
 }
+
+- (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)sendMouse:(NSEvent*)event mask:(std::uint8_t)mask {
+  if (!self.vncClient) return;
+  NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+  NSRect b = [self bounds];
+  if (b.size.width <= 0 || b.size.height <= 0) return;
+  int vx = static_cast<int>(std::lround((pt.x / b.size.width) * 800.0));
+  int vy = static_cast<int>(std::lround(((b.size.height - pt.y) / b.size.height) * 480.0));
+  vx = std::max(0, std::min(799, vx));
+  vy = std::max(0, std::min(479, vy));
+  self.vncClient->send_pointer_event(mask, static_cast<std::uint16_t>(vx),
+                                     static_cast<std::uint16_t>(vy));
+}
+
+- (void)mouseDown:(NSEvent*)event { [[self window] makeFirstResponder:self]; [self sendMouse:event mask:1]; }
+- (void)mouseDragged:(NSEvent*)event { [self sendMouse:event mask:1]; }
+- (void)mouseUp:(NSEvent*)event { [self sendMouse:event mask:0]; }
+- (void)rightMouseDown:(NSEvent*)event { [[self window] makeFirstResponder:self]; [self sendMouse:event mask:4]; }
+- (void)rightMouseDragged:(NSEvent*)event { [self sendMouse:event mask:4]; }
+- (void)rightMouseUp:(NSEvent*)event { [self sendMouse:event mask:0]; }
+
+- (void)keyDown:(NSEvent*)event {
+  if (!self.vncClient) return;
+  NSString* chars = [event characters];
+  if ([chars length] > 0) {
+    unichar ch = [chars characterAtIndex:0];
+    std::uint32_t sym = 0;
+    if (ch == '\r' || ch == '\n') sym = 0xFF0D;
+    else if (ch == 0x7F || ch == NSBackspaceCharacter) sym = 0xFF08;
+    else if (ch == '\t') sym = 0xFF09;
+    else if (ch == 0x1B) sym = 0xFF1B;
+    else if (ch == NSLeftArrowFunctionKey) sym = 0xFF51;
+    else if (ch == NSUpArrowFunctionKey) sym = 0xFF52;
+    else if (ch == NSRightArrowFunctionKey) sym = 0xFF53;
+    else if (ch == NSDownArrowFunctionKey) sym = 0xFF54;
+    else if (ch == NSDeleteFunctionKey) sym = 0xFFFF;
+    else if (ch >= 0x20 && ch <= 0x7E) sym = static_cast<std::uint32_t>(ch);
+    if (sym) {
+      self.vncClient->send_key_event(true, sym);
+      self.vncClient->send_key_event(false, sym);
+    }
+  }
+}
 @end
 
 @interface X32LedButton : NSView
@@ -340,6 +391,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 @property(nonatomic, assign) std::uint8_t boardId;
 @property(nonatomic, assign) std::uint8_t encSubcmd;
 @property(nonatomic, assign) std::uint8_t pushCode;
+@property(nonatomic, assign) std::uint16_t ringBits;
 @property(nonatomic, assign) double angle;
 @property(nonatomic, copy) NSString* label;
 @end
@@ -352,8 +404,19 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
   NSRect b = [self bounds];
-  CGFloat r = MIN(b.size.width, b.size.height - 14.0) * 0.42;
+  CGFloat r = MIN(b.size.width, b.size.height - 14.0) * 0.40;
   NSPoint c = NSMakePoint(b.size.width * 0.5, 16.0 + r);
+  // 13-LED encoder ring from UART2 'R' frames
+  for (int i = 0; i < 13; ++i) {
+    double a = (-2.356 + (4.712 * i) / 12.0);
+    CGFloat lx = c.x + (r + 4.5) * std::sin(a);
+    CGFloat ly = c.y + (r + 4.5) * std::cos(a);
+    bool on = ((self.ringBits >> i) & 1u) != 0;
+    NSColor* lc = on ? [NSColor colorWithSRGBRed:1.0 green:0.72 blue:0.15 alpha:1.0]
+                     : [NSColor colorWithWhite:0.20 alpha:1.0];
+    [lc setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(lx - 1.6, ly - 1.6, 3.2, 3.2)] fill];
+  }
   NSBezierPath* ring = [NSBezierPath bezierPathWithOvalInRect:
       NSMakeRect(c.x - r, c.y - r, r * 2.0, r * 2.0)];
   [[NSColor colorWithSRGBRed:0.22 green:0.24 blue:0.28 alpha:1.0] setFill];
@@ -472,8 +535,21 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   [self setNeedsDisplay:YES];
 }
 
+- (BOOL)isDragging { return _dragging; }
+
 - (void)mouseDown:(NSEvent*)event {
+  if ([event clickCount] == 2) {
+    self.adcValue = 3072; // 0 dB unity
+    if (self.surfClient) {
+      self.surfClient->send_fader_touch(self.stripIndex, true);
+      self.surfClient->send_fader(self.stripIndex, self.adcValue);
+      self.surfClient->send_fader_touch(self.stripIndex, false);
+    }
+    [self setNeedsDisplay:YES];
+    return;
+  }
   _dragging = true;
+  if (self.surfClient) self.surfClient->send_fader_touch(self.stripIndex, true);
   [self updateFromEvent:event];
 }
 
@@ -483,7 +559,24 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 
 - (void)mouseUp:(NSEvent*)event {
   (void)event;
+  if (_dragging && self.surfClient) {
+    self.surfClient->send_fader_touch(self.stripIndex, false);
+  }
   _dragging = false;
+}
+
+- (void)scrollWheel:(NSEvent*)event {
+  CGFloat dy = [event scrollingDeltaY];
+  if (dy == 0) return;
+  int step = ([event modifierFlags] & NSEventModifierFlagShift) ? 32 : 128;
+  int next = static_cast<int>(self.adcValue) + (dy > 0 ? step : -step);
+  self.adcValue = static_cast<std::uint16_t>(std::max(0, std::min(4095, next)));
+  if (self.surfClient) {
+    self.surfClient->send_fader_touch(self.stripIndex, true);
+    self.surfClient->send_fader(self.stripIndex, self.adcValue);
+    self.surfClient->send_fader_touch(self.stripIndex, false);
+  }
+  [self setNeedsDisplay:YES];
 }
 @end
 
@@ -500,7 +593,20 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   [[NSColor colorWithWhite:0.08 alpha:1.0] setFill];
   NSRectFill(b);
   int n = std::max(6, self.numSegments);
-  CGFloat segH = (b.size.height - 2.0) / n;
+  const bool strip_mode = (n <= 8);
+  const CGFloat top_pad = strip_mode ? 12.0 : 0.0;
+  if (strip_mode) {
+    // Gate (bit 6, amber) & Comp (bit 7, red) LEDs above strip bar
+    const bool gate_on = (self.meterBits & 0x40u) != 0;
+    const bool comp_on = (self.meterBits & 0x80u) != 0;
+    [(comp_on ? [NSColor systemRedColor]
+              : [NSColor colorWithSRGBRed:0.25 green:0.08 blue:0.08 alpha:1.0]) setFill];
+    NSRectFill(NSMakeRect(1.0, b.size.height - 5.0, b.size.width - 2.0, 4.0));
+    [(gate_on ? [NSColor systemOrangeColor]
+              : [NSColor colorWithSRGBRed:0.24 green:0.18 blue:0.06 alpha:1.0]) setFill];
+    NSRectFill(NSMakeRect(1.0, b.size.height - 10.5, b.size.width - 2.0, 4.0));
+  }
+  CGFloat segH = (b.size.height - 2.0 - top_pad) / n;
   std::uint32_t bits = (n > 8) ? self.wideBits : (self.meterBits & 0x3Fu);
   for (int i = 0; i < n; ++i) {
     bool lit = ((bits >> i) & 1u) != 0;
@@ -523,6 +629,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 @interface X32ScribbleView : NSView
 @property(nonatomic, assign) std::uint8_t colorCode;
 @property(nonatomic, copy) NSString* topText;
+@property(nonatomic, copy) NSString* subText;
 @property(nonatomic, copy) NSString* nameText;
 @end
 
@@ -540,7 +647,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
   ps.alignment = NSTextAlignmentCenter;
   NSDictionary* topA = @{
-    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:9.0 weight:NSFontWeightRegular],
+    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:8.5 weight:NSFontWeightRegular],
     NSForegroundColorAttributeName: fg,
     NSParagraphStyleAttributeName: ps
   };
@@ -549,8 +656,11 @@ NSColor* scribble_fg_color(std::uint8_t color) {
     NSForegroundColorAttributeName: fg,
     NSParagraphStyleAttributeName: ps
   };
-  [(self.topText ?: @"") drawInRect:NSMakeRect(b.origin.x + 1, b.origin.y + b.size.height - 13, b.size.width - 2, 12)
-                    withAttributes:topA];
+  NSString* topLine = (self.subText.length > 0)
+      ? [NSString stringWithFormat:@"%@ %@", self.topText ?: @"", self.subText]
+      : (self.topText ?: @"");
+  [topLine drawInRect:NSMakeRect(b.origin.x + 1, b.origin.y + b.size.height - 13, b.size.width - 2, 12)
+       withAttributes:topA];
   [(self.nameText ?: @"") drawInRect:NSMakeRect(b.origin.x + 1, b.origin.y + 3, b.size.width - 2, 13)
                      withAttributes:botA];
 }
@@ -577,6 +687,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 @property(nonatomic, strong) NSTextField* statusLabel;
 @property(nonatomic, strong) NSMutableArray<X32StripView*>* strips;
 @property(nonatomic, strong) NSMutableArray<X32LedButton*>* extraBtns;
+@property(nonatomic, strong) NSMutableArray<X32EncoderControl*>* encoders;
 @property(nonatomic, strong) X32MeterBar* mainLBar;
 @property(nonatomic, strong) X32MeterBar* mainRBar;
 @property(nonatomic, strong) X32MeterBar* soloBar;
@@ -611,7 +722,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   self.window = [[NSWindow alloc]
       initWithContentRect:frame
                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                           NSWindowStyleMaskMiniaturizable)
+                           NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                   backing:NSBackingStoreBuffered
                     defer:NO];
   self.window.title = self.windowTitle;
@@ -622,6 +733,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   NSView* root = self.window.contentView;
   self.strips = [NSMutableArray arrayWithCapacity:25];
   self.extraBtns = [NSMutableArray array];
+  self.encoders = [NSMutableArray array];
 
   // Top Status Bar
   self.statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(16, winH - 26, winW - 32, 18)];
@@ -653,6 +765,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
     enc.encSubcmd = static_cast<std::uint8_t>(0x0D + i);
     enc.pushCode = static_cast<std::uint8_t>(0x17 + i);
     enc.label = [NSString stringWithFormat:@"ENC %d", i + 1];
+    [self.encoders addObject:enc];
     [root addSubview:enc];
   }
 
@@ -690,8 +803,8 @@ NSColor* scribble_fg_color(std::uint8_t color) {
 
   // Left of LCD: Left Bank Layer Switches (board 4) & Bus/DCA Layer Switches (board 8)
   const NavDef leftBanks[] = {
-      {0x01, "CH 1-16"}, {0x02, "CH 17-32"}, {0x03, "AUX / FX"},
-      {0x04, "BUS MSTR"}, {0x00, "SENDS/FDR"},
+      {0x00, "DAW"}, {0x01, "CH 1-16"}, {0x02, "CH 17-32"},
+      {0x03, "AUX/FX"}, {0x04, "BUS MSTR"},
   };
   for (int i = 0; i < 5; ++i) {
     X32LedButton* b = [self makeBtn:NSMakeRect(20, winH - 90 - i * 38, 108, 30)
@@ -704,15 +817,16 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   }
 
   const NavDef rightBanks[] = {
-      {0x01, "DCA 1-8"}, {0x02, "BUS 1-8"}, {0x03, "BUS 9-16"},
-      {0x04, "MTX / MC"}, {0x00, "GROUP"}, {0x05, "CLR SOLO"},
+      {0x00, "SENDS"}, {0x01, "DCA 1-8"}, {0x02, "BUS 1-8"},
+      {0x03, "BUS 9-16"}, {0x04, "MTX / MC"},
   };
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 5; ++i) {
+    NSColor* col = (i == 0) ? [NSColor systemOrangeColor] : [NSColor systemCyanColor];
     X32LedButton* b = [self makeBtn:NSMakeRect(140, winH - 90 - i * 38, 108, 30)
                               board:8
                                code:rightBanks[i].code
                               label:[NSString stringWithUTF8String:rightBanks[i].label]
-                              color:[NSColor systemCyanColor]];
+                              color:col];
     [self.extraBtns addObject:b];
     [root addSubview:b];
   }
@@ -769,6 +883,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
                                               selector:@selector(onTick:)
                                               userInfo:nil
                                                repeats:YES];
+  [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
 }
 
 - (void)onTick:(NSTimer*)t {
@@ -804,6 +919,15 @@ NSColor* scribble_fg_color(std::uint8_t color) {
       [b setNeedsDisplay:YES];
     }
   }
+  for (X32EncoderControl* enc in self.encoders) {
+    if (enc.boardId < 2 && enc.encSubcmd < 32) {
+      std::uint16_t rb = ss.enc_ring[enc.boardId][enc.encSubcmd];
+      if (enc.ringBits != rb) {
+        enc.ringBits = rb;
+        [enc setNeedsDisplay:YES];
+      }
+    }
+  }
 
   if (self.mainLBar.wideBits != ss.main_l_bits) {
     self.mainLBar.wideBits = ss.main_l_bits;
@@ -836,17 +960,20 @@ NSColor* scribble_fg_color(std::uint8_t color) {
       sv.meterBar.meterBits = ss.strip_meter[s];
       [sv.meterBar setNeedsDisplay:YES];
     }
-    if (sv.fader.adcValue != ss.fader[s]) {
+    if (![sv.fader isDragging] && sv.fader.adcValue != ss.fader[s]) {
       sv.fader.adcValue = ss.fader[s];
       [sv.fader setNeedsDisplay:YES];
     }
-    NSString* top = [NSString stringWithUTF8String:ss.scribble[s].top_text.c_str()];
-    NSString* name = [NSString stringWithUTF8String:ss.scribble[s].name_text.c_str()];
+    NSString* top = [NSString stringWithUTF8String:ss.scribble[s].top_text.c_str()] ?: @"";
+    NSString* sub = [NSString stringWithUTF8String:ss.scribble[s].sub_text.c_str()] ?: @"";
+    NSString* name = [NSString stringWithUTF8String:ss.scribble[s].name_text.c_str()] ?: @"";
     if (sv.scribble.colorCode != ss.scribble[s].color ||
-        ![sv.scribble.topText isEqualToString:top] ||
-        ![sv.scribble.nameText isEqualToString:name]) {
+        ![(sv.scribble.topText ?: @"") isEqualToString:top] ||
+        ![(sv.scribble.subText ?: @"") isEqualToString:sub] ||
+        ![(sv.scribble.nameText ?: @"") isEqualToString:name]) {
       sv.scribble.colorCode = ss.scribble[s].color;
       sv.scribble.topText = top;
+      sv.scribble.subText = sub;
       sv.scribble.nameText = name;
       [sv.scribble setNeedsDisplay:YES];
     }

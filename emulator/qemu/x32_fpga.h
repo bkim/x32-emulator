@@ -57,6 +57,8 @@ struct X32FpgaState {
      * writes a routing table at 0x000700NN. */
     uint32_t rt_word;           /* 4-byte assembler for runtime words */
     int rt_byte_idx;
+    uint32_t rt_resp;           /* MISO response word shifted out on next word */
+    qemu_irq done_irq;          /* drives GPIO1.2 (FPGA_DONE) */
     uint32_t fpga_regs[16];
     uint32_t fpga_table[512];
     uint32_t reg_scans;
@@ -71,19 +73,9 @@ struct X32FpgaState {
     uint32_t route_forwarded;
     uint8_t spi_byte_pos;
     uint8_t wr_phase;
-
-    /*
-     * AES50 receive mailboxes, port A at 0x40000 and port B at 0x50000: two
-     * packet slots each at +0x2000 and +0x2100, their full bits at +0x3002
-     * (write 1 to clear).  Bits 2 and 3 of register 0xF: port A / B is down.
-     */
-    uint32_t aes50_down;
-    uint32_t aes50_rx[2][2][X32_FPGA_AES50_SLOT_WORDS];
-    uint32_t aes50_full[2];
-    uint32_t aes50_addr;        /* register of the access in progress */
-    uint32_t rd_value;          /* shifted out with the data word of a read */
-    uint8_t aes50_in[8 + 4 * X32_FPGA_AES50_SLOT_WORDS];
-    uint32_t aes50_in_len;
+    uint32_t spi_width;     /* current CSPI BURST_LENGTH in bits */
 };
+
+void x32_fpga_set_width(unsigned bits);
 
 #endif

@@ -1333,6 +1333,7 @@ struct CoSimState {
     float card_in_frame[32] = {};
     float card_out_frame[32] = {};
     bool use_card_bridge = false;
+    bool out_tap_monitor = false;
     SockHandle card_srv = kInvalidSock;
     SockHandle card_cli = kInvalidSock;
     std::uint32_t card_seq = 0;
@@ -1744,19 +1745,14 @@ void mix_tx(void* ctx, unsigned n, unsigned ch, unsigned slot,
         st->mix_to_fx[st->wr_bank][f][ch & 1][slot] = value;
         return;
     }
-    const bool is_monitor = (st->opts.out_tap == "monitor");
-    const unsigned tap_n = is_monitor ? 7u : 5u;
-    const unsigned tap_ch = is_monitor ? 0u : 1u;
+    const unsigned tap_n = st->out_tap_monitor ? 7u : 5u;
+    const unsigned tap_ch = st->out_tap_monitor ? 0u : 1u;
     if (n == tap_n && ch == tap_ch) {
         if (slot == 6) {
-            st->cur_l = static_cast<float>(
-                static_cast<double>(static_cast<std::int32_t>(value)) /
-                2147483648.0);
+            st->cur_l = static_cast<float>(static_cast<std::int32_t>(value)) * (1.0f / 2147483648.0f);
             st->main_l_sumsq += static_cast<double>(st->cur_l) * st->cur_l;
         } else if (slot == 7) {
-            st->cur_r = static_cast<float>(
-                static_cast<double>(static_cast<std::int32_t>(value)) /
-                2147483648.0);
+            st->cur_r = static_cast<float>(static_cast<std::int32_t>(value)) * (1.0f / 2147483648.0f);
             st->main_r_sumsq += static_cast<double>(st->cur_r) * st->cur_r;
             ++st->main_rms_n;
             st->wav.push(st->cur_l, st->cur_r);
@@ -1863,8 +1859,9 @@ public:
                 job_ns_ = ns0;
                 job_bp_ = bp0;
                 seq = ++local_seq_;
-                work_seq_.store(seq, std::memory_order_seq_cst);
-                if (worker_sleeping_.load(std::memory_order_seq_cst)) {
+                work_seq_.store(seq, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (worker_sleeping_.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(mu_);
                     cv_work_.notify_one();
                 }
@@ -1881,8 +1878,9 @@ public:
                         if (ack_seq_.load(std::memory_order_acquire) >= seq) break;
                     }
                     if (ack_seq_.load(std::memory_order_acquire) < seq) {
-                        main_sleeping_.store(true, std::memory_order_seq_cst);
-                        if (ack_seq_.load(std::memory_order_seq_cst) < seq) {
+                        main_sleeping_.store(true, std::memory_order_relaxed);
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        if (ack_seq_.load(std::memory_order_acquire) < seq) {
                             std::unique_lock<std::mutex> lk(mu_);
                             cv_done_.wait(lk, [this, seq] {
                                 return ack_seq_.load(std::memory_order_acquire) >= seq;
@@ -1909,11 +1907,11 @@ private:
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
     std::thread fx_thread_;
-    std::atomic<std::uint64_t> work_seq_{0};
-    std::atomic<std::uint64_t> ack_seq_{0};
-    std::atomic<bool> worker_sleeping_{false};
-    std::atomic<bool> main_sleeping_{false};
-    std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<std::uint64_t> work_seq_{0};
+    alignas(64) std::atomic<std::uint64_t> ack_seq_{0};
+    alignas(64) std::atomic<bool> worker_sleeping_{false};
+    alignas(64) std::atomic<bool> main_sleeping_{false};
+    alignas(64) std::atomic<bool> stop_{false};
     std::uint64_t local_seq_ = 0;
     std::uint64_t job_c0_ = 0, job_c1_ = 0, job_ns_ = 0;
     unsigned job_bp_ = 0;
@@ -1951,8 +1949,9 @@ private:
                     if (s >= next_seq) break;
                 }
                 if (s < next_seq) {
-                    worker_sleeping_.store(true, std::memory_order_seq_cst);
-                    if (work_seq_.load(std::memory_order_seq_cst) < next_seq) {
+                    worker_sleeping_.store(true, std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (work_seq_.load(std::memory_order_acquire) < next_seq) {
                         std::unique_lock<std::mutex> lk(mu_);
                         cv_work_.wait(lk, [this, next_seq] {
                             return work_seq_.load(std::memory_order_acquire) >= next_seq;
@@ -1963,8 +1962,9 @@ private:
             }
             if (stop_.load(std::memory_order_acquire)) return;
             run_core_slice(st.dsp[1], &st.fx_blk_f, job_c0_, job_c1_, job_ns_, job_bp_);
-            ack_seq_.store(next_seq, std::memory_order_seq_cst);
-            if (main_sleeping_.load(std::memory_order_seq_cst)) {
+            ack_seq_.store(next_seq, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (main_sleeping_.load(std::memory_order_relaxed)) {
                 std::lock_guard<std::mutex> lk(mu_);
                 cv_done_.notify_one();
             }
@@ -2209,6 +2209,7 @@ int run_dsp_server(const DspServerOptions& opts) {
 
     CoSimState st;
     st.opts = opts;
+    st.out_tap_monitor = (opts.out_tap == "monitor");
     if (!opts.card_bridge_spec.empty()) {
         std::string chost;
         int cport = 0;

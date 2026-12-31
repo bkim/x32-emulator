@@ -1,5 +1,6 @@
 #include "dsp/dsp_server.h"
 #include "dsp/sharc_core.h"
+#include "dsp/serve_slices.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2642,9 +2643,9 @@ int run_dsp_server(const DspServerOptions& opts) {
             std::uint8_t partial[sizeof(DspSockMsg)] = {};
             std::size_t partial_len = 0;
             bool eof = false;
-            while (!g_stop && !eof) {
-                // 1. Drain a bounded batch of ready socket messages so SPI bursts
-                // cannot starve real-time audio pacing.
+            // Drain a bounded batch of ready socket messages so SPI bursts
+            // cannot starve real-time audio pacing.
+            auto drain = [&]() -> bool {
                 for (int batch = 0; batch < 128 && !g_stop; ++batch) {
                     DspSockMsg msg{};
                     const int r = try_read_msg(cli, &msg, partial, &partial_len);
@@ -2652,7 +2653,18 @@ int run_dsp_server(const DspServerOptions& opts) {
                     if (r == 0) break;
                     if (!process_msg(msg)) { eof = true; break; }
                 }
-                if (eof || g_stop) break;
+                return !eof && !g_stop;
+            };
+            auto run_audio = [&](std::uint64_t frames) {
+                run_in_slices(
+                    static_cast<unsigned>(frames), kBlockFrames,
+                    [&](unsigned n) { runner.advance(n * kSampleSteps); },
+                    drain);
+                maybe_flush_stats();
+            };
+            while (!g_stop && !eof) {
+                // 1. Serve whatever is waiting.
+                if (!drain()) break;
 
                 // 2. Pace 48 kHz real-time audio blocks from output-ring watermark
                 // when both DSPs are booted, or steady_clock when input-only.
@@ -2663,8 +2675,7 @@ int run_dsp_server(const DspServerOptions& opts) {
                         if (fill < kTargetFill) {
                             const std::uint64_t f_run = std::min<std::uint64_t>(
                                 kTargetFill - fill, 256u);
-                            runner.advance(f_run * kSampleSteps);
-                            maybe_flush_stats();
+                            run_audio(f_run);
                             continue;
                         }
                     } else if (rt_clock_started) {
@@ -2677,15 +2688,13 @@ int run_dsp_server(const DspServerOptions& opts) {
                             rt_origin = now;
                             rt_base_frames = st.dsp[0].frames;
                             target_frames = kBlockFrames;
-                            runner.advance(target_frames * kSampleSteps);
-                            maybe_flush_stats();
+                            run_audio(target_frames);
                             continue;
                         }
                         if (target_frames > rt_frames_run) {
                             const std::uint64_t f_run = std::min<std::uint64_t>(
                                 target_frames - rt_frames_run, 256u);
-                            runner.advance(f_run * kSampleSteps);
-                            maybe_flush_stats();
+                            run_audio(f_run);
                             continue;
                         }
                     }

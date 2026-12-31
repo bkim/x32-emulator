@@ -187,6 +187,13 @@ int run_self_test(const CliOptions& opts) {
   return 0;
 }
 
+// +monospacedSystemFontOfSize: can intermittently return nil, which throws when
+// placed in an attribute dictionary inside drawRect:. Always return a font.
+NSFont* mono_font(CGFloat size, NSFontWeight weight) {
+  NSFont* f = [NSFont monospacedSystemFontOfSize:size weight:weight];
+  return f ? f : [NSFont systemFontOfSize:size weight:weight];
+}
+
 NSColor* scribble_bg_color(std::uint8_t color) {
   const std::uint8_t base = color & 0x07u;
   const bool inv = (color & 0x08u) != 0;
@@ -271,7 +278,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
     } else if (!_cachedImg) {
       x32::VncSnapshot meta = snap;
       NSDictionary* attrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightMedium],
+        NSFontAttributeName: mono_font(13, NSFontWeightMedium),
         NSForegroundColorAttributeName: [NSColor colorWithWhite:0.75 alpha:1.0]
       };
       NSString* msg = meta.connected ? @"Waiting for X32 LCD frame..." : @"Connecting to QEMU VNC...";
@@ -647,7 +654,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
   ps.alignment = NSTextAlignmentCenter;
   NSDictionary* topA = @{
-    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:8.5 weight:NSFontWeightRegular],
+    NSFontAttributeName: mono_font(8.5, NSFontWeightRegular),
     NSForegroundColorAttributeName: fg,
     NSParagraphStyleAttributeName: ps
   };
@@ -741,7 +748,7 @@ NSColor* scribble_fg_color(std::uint8_t color) {
   self.statusLabel.bordered = NO;
   self.statusLabel.drawsBackground = NO;
   self.statusLabel.textColor = [NSColor colorWithWhite:0.80 alpha:1.0];
-  self.statusLabel.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightMedium];
+  self.statusLabel.font = mono_font(11, NSFontWeightMedium);
   self.statusLabel.stringValue = @"Connecting to X32 QEMU Surface & VNC...";
   [root addSubview:self.statusLabel];
 

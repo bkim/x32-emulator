@@ -11,6 +11,7 @@ import time
 
 RELAY = pathlib.Path(__file__).with_name("osc_relay.py")
 RENEW = b"/renew\0\0,\0\0\0"
+XREMOTE = b"/xremote\0\0\0\0,\0\0\0"
 failures = 0
 
 
@@ -52,7 +53,11 @@ try:
     check("no renewal without a subscription", RENEW not in received(console, 0.7))
 
     send(b"/batchsubscribe\0,\0\0\0")
-    check("renews a silent editor's subscription", received(console, 1.0).count(RENEW) >= 2)
+    first = received(console, 0.05)
+    check("asks for change updates at once (/xremote)", XREMOTE in first)
+    later = received(console, 1.0)
+    check("renews a silent editor's subscription", later.count(RENEW) >= 2)
+    check("keeps asking for change updates", later.count(XREMOTE) >= 2)
 
     send(b"/unsubscribe\0\0\0\0,\0\0\0")
     received(console, 0.3)

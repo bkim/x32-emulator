@@ -8,7 +8,8 @@ address. This relay rewrites it to 127.0.0.1.
 Subscriptions expire unless renewed, and M32-Edit has been seen to send no
 /renew to the emulator, which froze its meters after about 25 seconds. So the
 relay renews for any editor that has subscribed, until it unsubscribes from
-everything or closes its port.
+everything or closes its port. It sends /xremote for them too: without it the
+console does not report changes, such as the other fader of a linked pair.
 
 Usage: osc_relay.py <listen_port> <qemu_forward_port> [renew_seconds]
 """
@@ -21,6 +22,7 @@ import time
 GUEST, HOST = b"10.0.2.15", b"127.0.0.1"
 SUBSCRIBE = {b"/subscribe", b"/batchsubscribe", b"/formatsubscribe"}
 RENEW = b"/renew\0\0,\0\0\0"  # no argument: renew everything
+XREMOTE = b"/xremote\0\0\0\0,\0\0\0"  # send me changes made on the console
 
 
 def is_open(port: int) -> bool:
@@ -48,7 +50,8 @@ def main() -> None:
             next_renew = time.monotonic() + renew_every
             for addr in list(subscribed):
                 if is_open(addr[1]):
-                    upstream[addr].sendto(RENEW, ("127.0.0.1", console_port))
+                    for message in (RENEW, XREMOTE):
+                        upstream[addr].sendto(message, ("127.0.0.1", console_port))
                 else:
                     subscribed.discard(addr)
         for sock in ready:
@@ -60,6 +63,8 @@ def main() -> None:
                 upstream[addr].sendto(data, ("127.0.0.1", console_port))
                 name = data.split(b"\0", 1)[0]
                 if name in SUBSCRIBE:
+                    if addr not in subscribed:
+                        upstream[addr].sendto(XREMOTE, ("127.0.0.1", console_port))
                     subscribed.add(addr)
                 elif name == b"/unsubscribe" and data[len(b"/unsubscribe"):].strip(b"\0,") == b"":
                     subscribed.discard(addr)

@@ -91,6 +91,8 @@ Point the editor at `127.0.0.1`. `tools/osc_relay.py` sits between it and QEMU
 and does two things: it replaces the console's private address in replies, and
 it renews the editor's subscriptions every 8 seconds. M32-Edit was seen to send
 no `/renew` to the emulator, which froze its meters after about 25 seconds.
+It also sends `/xremote` for subscribed editors, so they are told about changes
+made on the console, such as the other fader of a linked pair.
 
 ### Timing fixes
 

@@ -10,7 +10,8 @@
 #
 # Optional overrides: SD, FIRMWARE, QEMU, AUDIO_OUT (coreaudio|none),
 # AUDIO_IN (none|coreaudio), VNC_DISP (port 5900+N), MON_PORT, OSC_PORT,
-# MODEL (M32|X32), BUILD, EMU (engine binary), CARD, CARD_PORT.
+# MODEL (M32|X32), BUILD, EMU (engine binary), CARD, CARD_PORT, CARD_BUFFER,
+# CARD_BLOCK, OUT_BUFFER, STATS.
 #
 # Multichannel input: CARD="BlackHole 16ch" feeds that device into the emulated
 # expansion card (channels 1-16 = Card 1-16; route them on the console under
@@ -42,6 +43,11 @@ FWD_PORT=$((OSC_PORT + 1000))  # QEMU's side of the OSC relay
 MODEL=${MODEL:-M32}
 CARD=${CARD:-}
 CARD_PORT=${CARD_PORT:-10025}
+# Buffers, in sample frames at 48 kHz (48 = 1 ms).
+CARD_BUFFER=${CARD_BUFFER:-2048}  # input, before the console; 1024 for less delay
+CARD_BLOCK=${CARD_BLOCK:-64}      # per packet between engine and card bridge
+OUT_BUFFER=${OUT_BUFFER:-4096}    # output, after the console
+STATS=${STATS:-}                  # file for the engine's counters
 
 PANEL=1
 case "${1:-}" in
@@ -111,8 +117,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 "$EMU" dsp-server --sock "$WORK/dsp.sock" --tone-amp 0 \
-    --audio-out "$AUDIO_OUT" --audio-in "$AUDIO_IN" \
-    ${CARD:+--card-bridge "tcp:127.0.0.1:$CARD_PORT"} >"$WORK/dsp.log" 2>&1 &
+    --audio-out "$AUDIO_OUT" --audio-in "$AUDIO_IN" --out-buffer "$OUT_BUFFER" \
+    ${STATS:+--stats "$STATS"} \
+    ${CARD:+--card-bridge "tcp:127.0.0.1:$CARD_PORT" --card-block "$CARD_BLOCK"} >"$WORK/dsp.log" 2>&1 &
 DSP_PID=$!
 i=0
 while [ ! -S "$WORK/dsp.sock" ]; do
@@ -123,9 +130,9 @@ done
 
 if [ -n "$CARD" ]; then
     if [ "$CARD" = tones ]; then
-        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --tones >"$WORK/card.log" 2>&1 &
+        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --tones --prefill "$CARD_BUFFER" >"$WORK/card.log" 2>&1 &
     else
-        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --device "$CARD" >"$WORK/card.log" 2>&1 &
+        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --device "$CARD" --prefill "$CARD_BUFFER" >"$WORK/card.log" 2>&1 &
     fi
     CARD_PID=$!
     sleep 0.5

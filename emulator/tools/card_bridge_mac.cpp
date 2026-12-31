@@ -1,10 +1,10 @@
 // Feed a multichannel macOS input device (e.g. BlackHole 16ch) into the
 // emulator's 32-channel expansion card (x32emu dsp-server --card-bridge).
 //
-//   card_bridge_mac --connect HOST:PORT [--device NAME] [--tones]
+//   card_bridge_mac --connect HOST:PORT [--device NAME] [--tones] [--prefill FRAMES]
 //
-// The server sends one packet per sample frame and we answer each with one, so
-// the emulator sets the pace. --tones replaces the device with test signals.
+// The server sends packets of one or more sample frames (dsp-server
+// --card-block) and we answer each with as many, so the emulator sets the pace. --tones replaces the device with test signals.
 #include "card_bridge_core.h"
 
 #include <CoreAudio/CoreAudio.h>
@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,14 +27,15 @@ namespace {
 
 constexpr std::uint32_t kMagic = 0x32445243u;  // 'CRD2'
 
-struct Packet {
+struct Header {
     std::uint32_t magic, seq, frames, channels;
-    float samples[cardbridge::kChannels];
 };
-static_assert(sizeof(Packet) == 144, "card packet layout");
+constexpr std::uint32_t kMaxBlock = 1024;
 
-// ~21 ms buffered before starting, at most ~85 ms held.
-cardbridge::FrameRing ring(1024, 4096);
+// Input buffer: --prefill frames are collected before playback starts, and at
+// most four times that is held. It delays audio on the way into the console
+// only. 2048 is ~43 ms; the server takes audio in bursts.
+std::unique_ptr<cardbridge::FrameRing> ring;
 std::atomic<std::uint64_t> captured{0};  // frames delivered by the device
 
 template <class T>
@@ -96,7 +98,7 @@ OSStatus capture(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* in
                 merged[i * cardbridge::kChannels + base + c] = src[i * n + c];
         base += n;
     }
-    ring.push(merged.data(), frames, cardbridge::kChannels);
+    ring->push(merged.data(), frames, cardbridge::kChannels);
     captured += frames;
     return noErr;
 }
@@ -159,13 +161,22 @@ bool read_all(int fd, void* p, std::size_t n) {
 int main(int argc, char** argv) {
     std::string target, device = "BlackHole 16ch";
     bool tones = false;
+    long prefill = 2048;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--connect" && i + 1 < argc) target = argv[++i];
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
         else if (a == "--tones") tones = true;
+        else if (a == "--prefill" && i + 1 < argc) {
+            char* end = nullptr;
+            prefill = std::strtol(argv[++i], &end, 10);
+            if (*end || prefill < 64 || prefill > 65536) {
+                std::fprintf(stderr, "card-bridge: --prefill must be 64-65536 frames\n");
+                return 2;
+            }
+        }
         else {
-            std::fprintf(stderr, "usage: %s --connect HOST:PORT [--device NAME] [--tones]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s --connect HOST:PORT [--device NAME] [--tones] [--prefill FRAMES]\n", argv[0]);
             return 2;
         }
     }
@@ -174,6 +185,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "card-bridge: --connect HOST:PORT is required\n");
         return 2;
     }
+    ring = std::make_unique<cardbridge::FrameRing>(prefill, 4 * prefill);
     std::signal(SIGPIPE, SIG_IGN);
     if (!tones && !start_capture(device)) return 1;
     const int fd = connect_to(target.substr(0, colon), std::atoi(target.c_str() + colon + 1));
@@ -182,35 +194,50 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Packet in{}, out{kMagic, 0, 1, cardbridge::kChannels, {}};
-    std::uint64_t n = 0;
-    while (read_all(fd, &in, sizeof(in))) {
-        if (in.magic != kMagic) {
+    Header head{};
+    std::vector<float> from_console;
+    std::vector<char> reply;
+    std::uint64_t n = 0, logged = 0;
+    std::uint32_t seq = 0;
+    while (read_all(fd, &head, sizeof(head))) {
+        if (head.magic != kMagic || head.channels != cardbridge::kChannels ||
+            head.frames < 1 || head.frames > kMaxBlock) {
             std::fprintf(stderr, "card-bridge: bad packet from server\n");
             return 1;
         }
-        if (tones) {
-            // 1 kHz on channels 1-16; channel k (from 0) peaks at -(6 + 3k) dBFS.
-            const double s = std::sin(2.0 * M_PI * double(n % 48) / 48.0);
-            for (int k = 0; k < 16; ++k)
-                out.samples[k] = float(s * std::pow(10.0, -(6.0 + 3.0 * k) / 20.0));
-        } else {
-            ring.pop(out.samples);
+        from_console.resize(std::size_t(head.frames) * cardbridge::kChannels);
+        const std::size_t bytes = from_console.size() * sizeof(float);
+        if (!read_all(fd, from_console.data(), bytes)) break;
+
+        const Header out{kMagic, seq++, head.frames, cardbridge::kChannels};
+        reply.resize(sizeof(out) + bytes);
+        std::memcpy(reply.data(), &out, sizeof(out));
+        for (std::uint32_t i = 0; i < head.frames; ++i, ++n) {
+            float samples[cardbridge::kChannels] = {};
+            if (tones) {
+                // 1 kHz on channels 1-16; channel k (from 0) peaks at -(6 + 3k) dBFS.
+                const double s = std::sin(2.0 * M_PI * double(n % 48) / 48.0);
+                for (int k = 0; k < 16; ++k)
+                    samples[k] = float(s * std::pow(10.0, -(6.0 + 3.0 * k) / 20.0));
+            } else {
+                ring->pop(samples);
+            }
+            std::memcpy(reply.data() + sizeof(out) + i * sizeof(samples), samples, sizeof(samples));
         }
-        out.seq = static_cast<std::uint32_t>(n++);
-        if (!tones && n % 480000 == 0) {  // every 10 s of emulator audio
+        if (!tones && n / 480000 != logged) {  // every 10 s of emulator audio
+            logged = n / 480000;
             std::fprintf(stderr, "card-bridge: %llu s, %llu dropped, %llu underruns\n",
                          static_cast<unsigned long long>(n / 48000),
-                         static_cast<unsigned long long>(ring.drops()),
-                         static_cast<unsigned long long>(ring.underruns()));
+                         static_cast<unsigned long long>(ring->drops()),
+                         static_cast<unsigned long long>(ring->underruns()));
         }
-        if (send(fd, &out, sizeof(out), 0) != static_cast<ssize_t>(sizeof(out))) break;
+        if (send(fd, reply.data(), reply.size(), 0) != static_cast<ssize_t>(reply.size())) break;
     }
     std::fprintf(stderr, "card-bridge: done (%llu frames, %llu captured, %llu dropped, %llu underruns)\n",
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(captured.load()),
-                 static_cast<unsigned long long>(ring.drops()),
-                 static_cast<unsigned long long>(ring.underruns()));
+                 static_cast<unsigned long long>(ring->drops()),
+                 static_cast<unsigned long long>(ring->underruns()));
     close(fd);
     return 0;
 }

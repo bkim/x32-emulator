@@ -1,6 +1,7 @@
 #include "dsp/dsp_server.h"
 #include "dsp/sharc_core.h"
 #include "dsp/serve_slices.h"
+#include "dsp/card_link.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1337,7 +1338,7 @@ struct CoSimState {
     bool out_tap_monitor = false;
     SockHandle card_srv = kInvalidSock;
     SockHandle card_cli = kInvalidSock;
-    std::uint32_t card_seq = 0;
+    CardLink card_link;
     std::FILE* xlive_f = nullptr;
     std::uint64_t xlive_rec_frames = 0;
 
@@ -1439,41 +1440,38 @@ struct CoSimState {
             }
         }
         if (card_cli == kInvalidSock) return;
-        struct CardHdr {
-            std::uint32_t magic;    // 'CRD2' = 0x32445243
-            std::uint32_t seq;
-            std::uint32_t frames;   // 1 frame per tick
-            std::uint32_t channels; // 32
-        } hdr{0x32445243u, card_seq++, 1u, 32u};
-        std::uint8_t pkt[16 + 32 * 4];
-        std::memcpy(pkt, &hdr, 16);
-        std::memcpy(pkt + 16, card_out_frame, 32 * 4);
-        const auto sent = ::send(card_cli, reinterpret_cast<const char*>(pkt), sizeof(pkt),
-#ifdef MSG_NOSIGNAL
-                                 MSG_NOSIGNAL
+        // Socket result as CardLink wants it: 0 closed, negative try again.
+        auto result = [](long r) -> long {
+            if (r >= 0) return r;
+#ifdef _WIN32
+            return ::WSAGetLastError() == WSAEWOULDBLOCK ? -1 : 0;
 #else
-                                 0
+            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -1 : 0;
 #endif
-        );
-        if (sent == static_cast<decltype(sent)>(sizeof(pkt))) {
-            ++card_bridge_tx_frames;
-        } else if (sent == 0) {
+        };
+        const bool ok = card_link.tick(
+            reinterpret_cast<const float*>(card_out_frame),
+            reinterpret_cast<float*>(card_in_frame),
+            [&](const unsigned char* p, std::size_t n) {
+                return result(static_cast<long>(::send(
+                    card_cli, reinterpret_cast<const char*>(p), static_cast<int>(n),
+#ifdef MSG_NOSIGNAL
+                    MSG_NOSIGNAL
+#else
+                    0
+#endif
+                    )));
+            },
+            [&](unsigned char* p, std::size_t n) {
+                return result(static_cast<long>(::recv(
+                    card_cli, reinterpret_cast<char*>(p), static_cast<int>(n), 0)));
+            });
+        card_bridge_tx_frames = card_link.frames_sent();
+        card_bridge_rx_frames = card_link.frames_received();
+        if (!ok) {
             close_sock(card_cli);
             card_cli = kInvalidSock;
-            return;
-        }
-        std::uint8_t rxp[16 + 32 * 4];
-        const auto got = ::recv(card_cli, reinterpret_cast<char*>(rxp), sizeof(rxp), 0);
-        if (got == static_cast<decltype(got)>(sizeof(rxp))) {
-            std::uint32_t magic = 0;
-            std::memcpy(&magic, rxp, 4);
-            if (magic == 0x32445243u) {
-                std::memcpy(card_in_frame, rxp + 16, 32 * 4);
-                ++card_bridge_rx_frames;
-            }
-        } else if (got == 0) {
-            close_sock(card_cli);
-            card_cli = kInvalidSock;
+            card_link = CardLink(opts.card_block);
         }
     }
     std::uint8_t preamp_pad[32] = {};
@@ -2233,6 +2231,7 @@ int run_dsp_server(const DspServerOptions& opts) {
                         set_sock_nonblock(cs, true);
                         st.card_srv = cs;
                         st.use_card_bridge = true;
+                        st.card_link = CardLink(opts.card_block);
                         std::fprintf(stderr, "dsp-server: 32-ch expansion card bridge listening on %s\n",
                                      opts.card_bridge_spec.c_str());
                     } else {
@@ -2670,7 +2669,9 @@ int run_dsp_server(const DspServerOptions& opts) {
                 // when both DSPs are booted, or steady_clock when input-only.
                 if (st.booted[0] && st.booted[1]) {
                     if (st.use_ring) {
-                        constexpr std::size_t kTargetFill = 4096;
+                        // Audio queued for the output device; less means less delay.
+                        const std::size_t kTargetFill =
+                            std::clamp<std::size_t>(opts.out_buffer, 1024, 12288);
                         const std::size_t fill = st.ring.size();
                         if (fill < kTargetFill) {
                             const std::uint64_t f_run = std::min<std::uint64_t>(

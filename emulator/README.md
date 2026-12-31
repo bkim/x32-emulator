@@ -63,8 +63,27 @@ under Routing > Inputs (or User In). Use a different device for the DAW's own
 input, or it will feed back. `CARD=tones` sends a test tone on each channel.
 
 `tools/card_bridge_mac.cpp` connects the device to the engine's
-`--card-bridge` TCP port. Every 10 seconds it logs dropped frames and
+`--card-bridge` TCP port, sending audio in blocks. Every 10 seconds it logs dropped frames and
 underruns; frames dropped while the console boots are expected.
+
+### Buffers
+
+All sizes are sample frames at 48 kHz (48 = 1 ms).
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `CARD_BUFFER` | 2048 | Input buffer before the console (holds at most 4x). `1024` gives less delay with less margin. |
+| `CARD_BLOCK` | 64 | Frames per packet between engine and bridge. `1` is the original protocol. |
+| `OUT_BUFFER` | 4096 | Output audio queued after the console. |
+
+`OUT_BUFFER` delays what you hear, on top of CoreAudio's own buffers. In a test
+on an M3 Max, 4096 had no output dropouts after boot, 2048 about 3 a second and
+1536 about 8. `STATS=file` writes the engine's counters, including
+`out_underruns` (which also counts the silent boot period).
+
+The bridge packet is `u32 magic 'CRD2', seq, frames, channels=32`, then
+`frames * 32` floats, in both directions; the bridge answers each packet with
+one of the same size (`src/dsp/card_link.h`).
 
 ### X32-Edit / M32-Edit
 
@@ -88,6 +107,7 @@ Rebuild QEMU after pulling changes to `qemu/`.
 
 ```sh
 python3 tools/test_osc_relay.py
+c++ -std=c++17 tools/test_card_link.cpp -o /tmp/t_link && /tmp/t_link
 c++ -std=c++17 tools/test_serve_slices.cpp -o /tmp/t_slices && /tmp/t_slices
 c++ -std=c++17 -Itools tools/test_card_bridge.cpp -o /tmp/t_ring && /tmp/t_ring
 c++ -std=c++17 -O2 tools/card_bridge_mac.cpp -framework CoreAudio -framework CoreFoundation -o /tmp/card_bridge

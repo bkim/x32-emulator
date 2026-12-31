@@ -66,6 +66,12 @@ input, or it will feed back. `CARD=tones` sends a test tone on each channel.
 `--card-bridge` TCP port, sending audio in blocks. Every 10 seconds it logs dropped frames and
 underruns; frames dropped while the console boots are expected.
 
+### What you hear
+
+The script sends the console's monitor bus to your audio device, so solo works;
+with nothing soloed it plays the console's monitor source. `OUT_TAP=main` sends
+the main mix instead.
+
 ### Buffers
 
 All sizes are sample frames at 48 kHz (48 = 1 ms).

@@ -3,6 +3,7 @@
 #include "dsp/sharc_ops_inl.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -3773,7 +3774,32 @@ std::uint64_t SharcCore::run_cycles_interp(std::uint64_t budget,
     return done;
 }
 
+namespace {
+// Float results follow MODE1 bit 15 (TRUNC) for as long as DSP code runs on this thread.
+// The console firmware sets it on both DSPs. The hardware keeps 40-bit registers and drops the
+// low 8 bits on a 32-bit store, so an envelope step smaller than one 32-bit unit still moves
+// the stored value; rounding to nearest returns the old value and the envelope sticks.
+// Registers here hold 32 bits, so every float result is truncated, not only the stored ones.
+// A change to TRUNC inside a run takes effect at the next one; firmware sets it once at boot.
+class FloatRounding {
+public:
+    explicit FloatRounding(std::uint32_t mode1)
+        : saved_((mode1 & (1u << 15)) ? std::fegetround() : -1) {
+        if (saved_ >= 0) std::fesetround(FE_TOWARDZERO);
+    }
+    ~FloatRounding() {
+        if (saved_ >= 0) std::fesetround(saved_);
+    }
+    FloatRounding(const FloatRounding&) = delete;
+    FloatRounding& operator=(const FloatRounding&) = delete;
+
+private:
+    int saved_;
+};
+} // namespace
+
 std::uint64_t SharcCore::run_cycles(std::uint64_t budget) {
+    const FloatRounding rounding(mode1);
     if (jit_disabled || debug_active()) {
         return run_cycles_interp(budget, false);
     }

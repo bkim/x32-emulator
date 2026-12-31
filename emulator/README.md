@@ -124,6 +124,16 @@ made on the console, such as the other fader of a linked pair.
 
 Rebuild QEMU after pulling changes to `qemu/`.
 
+### Float rounding
+
+The firmware sets the DSPs' truncate bit (`MODE1` bit 15), and the engine now
+follows it for float results (`FloatRounding` in `src/dsp/sharc_core.cpp`).
+With round-to-nearest, a slow envelope's step could be smaller than half a unit
+in the last place and get lost: a Precision Limiter with a release of about
+400 ms or more never let go of its gain reduction. The hardware computes in
+40 bits and drops the extra bits on a 32-bit store; the engine keeps 32 bits
+throughout, so results can still differ from hardware in the lowest bits.
+
 ### Tests
 
 ```sh
@@ -133,6 +143,10 @@ c++ -std=c++17 tools/test_serve_slices.cpp -o /tmp/t_slices && /tmp/t_slices
 c++ -std=c++17 -Itools tools/test_card_bridge.cpp -o /tmp/t_ring && /tmp/t_ring
 c++ -std=c++17 -O2 tools/card_bridge_mac.cpp -framework CoreAudio -framework CoreFoundation -o /tmp/card_bridge
 python3 tools/test_card_bridge.py /tmp/card_bridge
+# after a build in build/, which generates a header this one needs
+c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
+  tools/test_fp_rounding.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
+  src/ldr/*.cpp -o /tmp/t_fp && /tmp/t_fp
 ```
 
 With an emulator running as `CARD=tones` on a throwaway SD image (it changes

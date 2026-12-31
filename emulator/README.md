@@ -121,6 +121,11 @@ made on the console, such as the other fader of a linked pair.
   DSP's thread. On an M3 Max this cut the audio loop's load from 88% to 61% of
   real time and its longest stall from about 16 ms to 5 ms, which is what makes
   the small output buffers possible.
+- The DSP a control word goes to also gets 512 cycles that do not count as
+  audio time. The Mix DSP needs almost its whole 8-sample slot for audio, so
+  bursts of words (meter reads, fader moves) made it finish late, and the
+  output repeated 8 old samples: about one to two clicks a second. With the
+  extra cycles a 3-minute test recording had none.
 
 Rebuild QEMU after pulling changes to `qemu/`.
 
@@ -151,6 +156,8 @@ c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
 
 With an emulator running as `CARD=tones` on a throwaway SD image (it changes
 input routing), `python3 tools/card_input_check.py` checks all 16 levels.
+`python3 tools/tone_click_check.py REC.wav` counts clicks in a recording of
+channel 1's 1 kHz tone; its header says how to make one.
 
 ## Build
 

@@ -2461,6 +2461,11 @@ int run_dsp_server(const DspServerOptions& opts) {
     {
         constexpr double kCclk = 266.0e6;
         constexpr std::uint64_t kWireSteps = 512;
+        // Extra steps the addressed DSP gets per control word while the audio
+        // clock stands still. The Mix DSP needs nearly all of its 8-sample
+        // slot for audio; when handling words came out of that slot too, it
+        // finished late and the output repeated 8 old samples (a click).
+        constexpr std::uint64_t kControlSteps = 512;
         constexpr std::uint64_t kBootWireSteps = 8190;
         constexpr std::uint64_t kBootInitCycles = 27000000ull; // ~101 ms init before verify
         constexpr std::uint64_t kMaxInterFrameCycles = 13300000ull; // 50 ms cap
@@ -2614,6 +2619,7 @@ int run_dsp_server(const DspServerOptions& opts) {
                     runner.advance(step_cyc);
                 } else {
                     runner.advance(kWireSteps);
+                    st.dsp[cs].run_cycles(kControlSteps);
                 }
                 rx = st.dsp[cs].spi_feed(msg.word);
                 ++st.words[cs];

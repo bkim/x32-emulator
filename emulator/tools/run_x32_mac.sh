@@ -97,8 +97,14 @@ CARD_PID=""
 
 cleanup() {
     trap - EXIT INT TERM HUP
-    # Ask QEMU to quit so it closes the SD card cleanly.
+    # The console saves changes only about every 100 seconds, so send its own
+    # shutdown command (/-stat/lock 2), which saves within a second or two.
+    # Then ask QEMU to quit so it closes the SD card cleanly.
     if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
+        echo "Saving console settings..."
+        printf '/-stat/lock\000,i\000\000\000\000\000\002' |
+            nc -u -w 1 127.0.0.1 "$FWD_PORT" >/dev/null 2>&1 || true
+        sleep 3
         echo quit | nc -w 2 127.0.0.1 "$MON_PORT" >/dev/null 2>&1 || true
         wait "$RUN_PID" 2>/dev/null || true
     fi
@@ -118,6 +124,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+# Give the engine and QEMU their own process groups, so Ctrl-C reaches only this
+# script and the console can still save.
+set -m
 "$EMU" dsp-server --sock "$WORK/dsp.sock" --tone-amp 0 \
     --audio-out "$AUDIO_OUT" --audio-in "$AUDIO_IN" --out-buffer "$OUT_BUFFER" --out-device-buffer "$OUT_DEVICE_BUFFER" --out-tap "$OUT_TAP" \
     ${STATS:+--stats "$STATS"} \
@@ -148,6 +157,7 @@ X32_DSP_SOCK="$WORK/dsp.sock" X32_SURFACE_SOCK="$WORK/surface.sock" \
     --monitor "tcp:127.0.0.1:$MON_PORT,server,nowait" \
     --timeout 0 --no-trace >"$WORK/run.log" 2>&1 &
 RUN_PID=$!
+set +m
 i=0
 while ! nc -z 127.0.0.1 "$VNC_PORT" 2>/dev/null; do
     i=$((i + 1))

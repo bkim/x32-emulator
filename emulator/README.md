@@ -46,7 +46,11 @@ If QEMU's configure step reports a missing Python module (`distlib`, `tomli`),
 install it for that Python or configure QEMU once with `--python=...`.
 
 The script keeps an SD card image in `run/sd_mac.img`, so console settings
-persist. It boots as an M32; set `MODEL=X32` for an X32. Other settings are
+persist. The console itself saves only about every 100 seconds, and only if
+something changed (an old image date is normal), so on exit the
+script sends its shutdown command (`/-stat/lock 2`), which saves at once; killing
+QEMU directly can lose recent changes. The main fader starts at -oo after each
+boot while the console's Safe Main Levels preference is on. It boots as an M32; set `MODEL=X32` for an X32. Other settings are
 environment variables, listed at the top of the script.
 
 ### 16-channel input from a DAW

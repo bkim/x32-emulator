@@ -1,0 +1,167 @@
+#!/bin/sh
+# Run the X32 emulator on macOS with a permanent SD card image.
+#
+#   sh tools/run_x32_mac.sh                  # start (Ctrl-C to stop)
+#   sh tools/run_x32_mac.sh --no-panel       # without the console window
+#
+# The SD card is created on first run and then reused, so console settings
+# are kept. Delete it to start over. The VNC screen, QEMU monitor and OSC port
+# listen on 127.0.0.1 only; audio input is off unless AUDIO_IN is set.
+#
+# Optional overrides: SD, FIRMWARE, QEMU, AUDIO_OUT (coreaudio|none),
+# AUDIO_IN (none|coreaudio), VNC_DISP (port 5900+N), MON_PORT, OSC_PORT,
+# MODEL (M32|X32), BUILD, EMU (engine binary), CARD, CARD_PORT.
+#
+# Multichannel input: CARD="BlackHole 16ch" feeds that device into the emulated
+# expansion card (channels 1-16 = Card 1-16; route them on the console under
+# Routing > Inputs). CARD=tones sends test tones instead. Needs AUDIO_OUT, which
+# keeps the engine at real time.
+#
+# Build first (from emulator/):
+#   cmake -S . -B build && cmake --build build
+#   sh qemu/build_qemu.sh
+# BUILD selects another build directory. Put the firmware update file in
+# firmware/ at the top of the repository, or set FIRMWARE.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BUILD=${BUILD:-"$ROOT/build"}
+case $BUILD in /*) ;; *) BUILD="$ROOT/$BUILD" ;; esac
+EMU=${EMU:-"$BUILD/x32emu"}
+case $EMU in /*) ;; *) EMU="$ROOT/$EMU" ;; esac
+QEMU=${QEMU:-"$HOME/qemu/build/qemu-system-arm"}
+SD=${SD:-"$ROOT/run/sd_mac.img"}
+FIRMWARE=${FIRMWARE:-"$ROOT/../firmware/X32_Firmware_4.13.update"}
+AUDIO_OUT=${AUDIO_OUT:-coreaudio}
+AUDIO_IN=${AUDIO_IN:-none}
+VNC_DISP=${VNC_DISP:-10}
+VNC_PORT=$((5900 + VNC_DISP))
+MON_PORT=${MON_PORT:-4590}
+OSC_PORT=${OSC_PORT:-10023}
+FWD_PORT=$((OSC_PORT + 1000))  # QEMU's side of the OSC relay
+MODEL=${MODEL:-M32}
+CARD=${CARD:-}
+CARD_PORT=${CARD_PORT:-10025}
+
+PANEL=1
+case "${1:-}" in
+    "") ;;
+    --no-panel) PANEL=0 ;;
+    *) echo "Usage: $0 [--no-panel]" >&2; exit 2 ;;
+esac
+
+die() { echo "error: $*" >&2; exit 1; }
+
+[ -x "$EMU" ] || die "$EMU not found. Build it: cmake -S . -B build && cmake --build build"
+[ -x "$QEMU" ] || die "$QEMU not found. Build it first: sh qemu/build_qemu.sh"
+[ -f "$FIRMWARE" ] || die "firmware not found: $FIRMWARE (set FIRMWARE=/path/to/file.update)"
+for port in "$VNC_PORT" "$MON_PORT"; do
+    if nc -z 127.0.0.1 "$port" 2>/dev/null; then
+        die "port $port is in use (is the emulator already running?)"
+    fi
+done
+
+if [ ! -f "$SD" ]; then
+    echo "Creating SD card: $SD"
+    mkdir -p "$(dirname -- "$SD")"
+    "$EMU" mk-sd "$FIRMWARE" "$SD.tmp"
+    mv "$SD.tmp" "$SD"
+fi
+
+if [ -n "$CARD" ]; then
+    BRIDGE="$BUILD/card_bridge_mac"
+    if [ ! -x "$BRIDGE" ] || [ "$ROOT/tools/card_bridge_mac.cpp" -nt "$BRIDGE" ] ||
+        [ "$ROOT/tools/card_bridge_core.h" -nt "$BRIDGE" ]; then
+        mkdir -p "$BUILD"
+        clang++ -std=c++17 -O2 "$ROOT/tools/card_bridge_mac.cpp" \
+            -framework CoreAudio -framework CoreFoundation -o "$BRIDGE" ||
+            die "could not build the card bridge"
+    fi
+    [ "$AUDIO_OUT" != none ] || echo "warning: CARD without AUDIO_OUT runs unpaced" >&2
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/x32.XXXXXX")
+DSP_PID=""
+RUN_PID=""
+PANEL_PID=""
+RELAY_PID=""
+CARD_PID=""
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    # Ask QEMU to quit so it closes the SD card cleanly.
+    if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
+        echo quit | nc -w 2 127.0.0.1 "$MON_PORT" >/dev/null 2>&1 || true
+        wait "$RUN_PID" 2>/dev/null || true
+    fi
+    [ -z "$PANEL_PID" ] || kill "$PANEL_PID" 2>/dev/null || true
+    if [ -n "$RELAY_PID" ]; then
+        kill "$RELAY_PID" 2>/dev/null || true
+        wait "$RELAY_PID" 2>/dev/null || true
+    fi
+    [ -z "$DSP_PID" ] || kill "$DSP_PID" 2>/dev/null || true
+    # The card bridge exits (and logs its totals) once the DSP server is gone.
+    if [ -n "$CARD_PID" ]; then
+        sleep 0.5
+        kill "$CARD_PID" 2>/dev/null || true
+    fi
+    echo "Stopped. Logs: $WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+"$EMU" dsp-server --sock "$WORK/dsp.sock" --tone-amp 0 \
+    --audio-out "$AUDIO_OUT" --audio-in "$AUDIO_IN" \
+    ${CARD:+--card-bridge "tcp:127.0.0.1:$CARD_PORT"} >"$WORK/dsp.log" 2>&1 &
+DSP_PID=$!
+i=0
+while [ ! -S "$WORK/dsp.sock" ]; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || die "DSP server did not start; see $WORK/dsp.log"
+    sleep 0.1
+done
+
+if [ -n "$CARD" ]; then
+    if [ "$CARD" = tones ]; then
+        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --tones >"$WORK/card.log" 2>&1 &
+    else
+        "$BRIDGE" --connect "127.0.0.1:$CARD_PORT" --device "$CARD" >"$WORK/card.log" 2>&1 &
+    fi
+    CARD_PID=$!
+    sleep 0.5
+    kill -0 "$CARD_PID" 2>/dev/null || die "card bridge failed: $(cat "$WORK/card.log")"
+fi
+
+X32_DSP_SOCK="$WORK/dsp.sock" X32_SURFACE_SOCK="$WORK/surface.sock" \
+    "$EMU" run "$FIRMWARE" --qemu "$QEMU" --workdir "$WORK" --sd "$SD" \
+    --config "LCD=800,480,0,80:MDL=$MODEL:MAC=00,11,22,33,44,55" \
+    --vnc "127.0.0.1:$VNC_DISP" \
+    --monitor "tcp:127.0.0.1:$MON_PORT,server,nowait" \
+    --timeout 0 --no-trace >"$WORK/run.log" 2>&1 &
+RUN_PID=$!
+i=0
+while ! nc -z 127.0.0.1 "$VNC_PORT" 2>/dev/null; do
+    i=$((i + 1))
+    kill -0 "$RUN_PID" 2>/dev/null && [ "$i" -le 100 ] || die "QEMU did not start; see $WORK/run.log"
+    sleep 0.1
+done
+
+# OSC (X32-Edit / M32-Edit), this Mac only: editor -> relay -> QEMU -> console.
+# The relay replaces the console's private address in its replies.
+(echo "hostfwd_add udp:127.0.0.1:$FWD_PORT-:10023"; sleep 1) |
+    nc 127.0.0.1 "$MON_PORT" >"$WORK/monitor.log"
+python3 "$ROOT/tools/osc_relay.py" "$OSC_PORT" "$FWD_PORT" >"$WORK/relay.log" 2>&1 &
+RELAY_PID=$!
+sleep 0.5
+if grep -q "Could not" "$WORK/monitor.log" || ! kill -0 "$RELAY_PID" 2>/dev/null; then
+    echo "warning: OSC port $OSC_PORT or $FWD_PORT is in use; remote control is unavailable" >&2
+fi
+
+if [ "$PANEL" = 1 ]; then
+    "$BUILD/x32panel" --surface "$WORK/surface.sock" --vnc "127.0.0.1:$VNC_PORT" \
+        >"$WORK/panel.log" 2>&1 &
+    PANEL_PID=$!
+fi
+
+echo "$MODEL running (screen on 127.0.0.1:$VNC_PORT, OSC on 127.0.0.1:$OSC_PORT, SD card $SD). Press Ctrl-C to stop."
+wait "$RUN_PID"

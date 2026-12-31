@@ -938,8 +938,8 @@ int cmd_dsp_run(int argc, char** argv) {
                                             probe.nz[n][ch][sl]),
                                         probe.last[n][ch][sl]);
             if (!core.spi_tx.empty()) {
-                std::printf("  spi tx words=%zu first:",
-                            core.spi_tx.size());
+                std::printf("  spi tx words=%llu first:",
+                            static_cast<unsigned long long>(core.spi_tx_words));
                 for (std::size_t i = 0;
                      i < core.spi_tx.size() && i < 16; ++i)
                     std::printf(" %08x", core.spi_tx[i]);

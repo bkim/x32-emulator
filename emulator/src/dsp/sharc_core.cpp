@@ -129,6 +129,7 @@ void SharcCore::reset() {
     sport_irqs = 0;
     spi_rx.clear();
     spi_tx.clear();
+    spi_tx_words = 0;
     spi_tx_full = false;
     spi_txshift = 0;
     spi_words = 0;
@@ -675,10 +676,11 @@ void SharcCore::iop_write(std::uint32_t addr, std::uint32_t value) {
     if (addr == 0x1003) {
         spi_txshift = value;
         spi_tx_full = true;
-        spi_tx.push_back(value);
+        if (spi_tx.size() < kSpiTxKeep) spi_tx.push_back(value);
+        ++spi_tx_words;
         if (spi_log)
-            std::fprintf(stderr, "[spi] TXSPI <= %08x (%zu total)\n", value,
-                         spi_tx.size());
+            std::fprintf(stderr, "[spi] TXSPI <= %08x (%llu total)\n", value,
+                         static_cast<unsigned long long>(spi_tx_words));
         return;
     }
     if (addr == 0x1000 && (value & (3u << 18))) {

@@ -126,6 +126,9 @@ made on the console, such as the other fader of a linked pair.
   bursts of words (meter reads, fader moves) made it finish late, and the
   output repeated 8 old samples: about one to two clicks a second. With the
   extra cycles a 3-minute test recording had none.
+- The engine no longer keeps every word the DSPs send to the console. That list
+  grew by about 0.6 GB an hour, and each time it had to move, the audio could
+  drop out.
 
 Rebuild QEMU after pulling changes to `qemu/`.
 

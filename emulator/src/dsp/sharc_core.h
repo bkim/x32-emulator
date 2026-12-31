@@ -311,7 +311,9 @@ struct SharcCore {
     bool spi_log = false;
     mutable std::deque<std::uint32_t> spi_rx;
     mutable std::uint32_t spi_last_rx = 0;
-    std::vector<std::uint32_t> spi_tx;
+    std::vector<std::uint32_t> spi_tx; // the first kSpiTxKeep words, for diagnostics
+    static constexpr std::size_t kSpiTxKeep = 16;
+    std::uint64_t spi_tx_words = 0;
     std::uint32_t spi_feed(std::uint32_t wire);
     std::uint32_t spi_stat() const;
     bool spi_tx_full = false;

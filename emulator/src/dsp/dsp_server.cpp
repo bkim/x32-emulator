@@ -515,7 +515,7 @@ struct CoreAudioOut {
         }
     }
 
-    bool start(AudioRing* r, const std::string& dev_match) {
+    bool start(AudioRing* r, const std::string& dev_match, unsigned buffer_frames) {
         ring = r;
         AudioStreamBasicDescription fmt{};
         fmt.mSampleRate = 48000.0;
@@ -544,7 +544,7 @@ struct CoreAudioOut {
             }
         }
         active = true;
-        const UInt32 bytes = 1024 * 8;
+        const UInt32 bytes = std::clamp(buffer_frames, 128u, 1024u) * 8;
         for (int i = 0; i < 3; ++i) {
             if (AudioQueueAllocateBuffer(queue, bytes, &bufs[i]) != noErr) {
                 stop();
@@ -1811,6 +1811,7 @@ void fx_tx(void* ctx, unsigned n, unsigned ch, unsigned slot,
 // Uses an atomic spin-then-wait generation barrier to eliminate per-block futex storms.
 class ParallelCoSimRunner {
 public:
+    static constexpr std::uint64_t kMinParallelCycles = 6000;  // about one sample
     CoSimState& st;
     std::uint64_t cur_cycle = 0;
     std::uint64_t next_sport = kSampleSteps;
@@ -1846,7 +1847,12 @@ public:
                 st.in_ring.pop_frames_hold(&st.in_blk[st.blk_pos * 2], n_ticks);
             }
 
-            const bool run_fx = st.booted[1];
+            // The DSPs run in parallel for audio, but each control word from the
+            // console advances them only 512 cycles. Waking the FX thread costs
+            // far more than that, so short slices run both DSPs here. The FX
+            // thread is idle then: every slice ends with its acknowledgement.
+            const bool fx_on = st.booted[1];
+            const bool run_fx = fx_on && slice_end - cur_cycle >= kMinParallelCycles;
             const std::uint64_t c0 = cur_cycle;
             const std::uint64_t ns0 = next_sport;
             const unsigned bp0 = st.blk_pos;
@@ -1868,6 +1874,10 @@ public:
 
             if (st.booted[0]) {
                 run_core_slice(st.dsp[0], &st.mix_blk_f, c0, slice_end, ns0, bp0);
+            }
+
+            if (fx_on && !run_fx) {
+                run_core_slice(st.dsp[1], &st.fx_blk_f, c0, slice_end, ns0, bp0);
             }
 
             if (run_fx) {
@@ -2279,7 +2289,7 @@ int run_dsp_server(const DspServerOptions& opts) {
     const std::string want_out = (opts.audio_out == "auto") ? "coreaudio" : opts.audio_out;
     const std::string want_in = (opts.audio_in == "auto") ? "coreaudio" : opts.audio_in;
     if (want_out == "coreaudio") {
-        if (ca_out.start(&st.ring, opts.audio_out_dev)) {
+        if (ca_out.start(&st.ring, opts.audio_out_dev, opts.out_device_buffer)) {
             st.use_ring = true;
             std::fprintf(stderr, "dsp-server: CoreAudio 48 kHz stereo output active\n");
         } else {
@@ -2671,7 +2681,7 @@ int run_dsp_server(const DspServerOptions& opts) {
                     if (st.use_ring) {
                         // Audio queued for the output device; less means less delay.
                         const std::size_t kTargetFill =
-                            std::clamp<std::size_t>(opts.out_buffer, 1024, 12288);
+                            std::clamp<std::size_t>(opts.out_buffer, 512, 12288);
                         const std::size_t fill = st.ring.size();
                         if (fill < kTargetFill) {
                             const std::uint64_t f_run = std::min<std::uint64_t>(

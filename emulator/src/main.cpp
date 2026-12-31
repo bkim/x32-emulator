@@ -45,6 +45,7 @@ void usage() {
         "                     [--audio-in none|auto|coreaudio|pulse] [--audio-in-dev NAME] [--audio-in-ch N]\n"
         "                     [--out-tap main|monitor] [--card-bridge tcp:HOST:PORT]\n"
         "                     [--card-block FRAMES] [--out-buffer FRAMES]\n"
+        "                     [--out-device-buffer FRAMES]\n"
         "                     [--xlive-dir DIR] [--list-audio] [--stats FILE]\n"
         "  x32emu dsp-bench   <rec.txt> [--seconds S] [--verbose]\n"
         "  x32emu run     <firmware.update> [--hw-rev X] [--workdir DIR] [--timeout N] [--qemu PATH]\n"
@@ -1667,6 +1668,8 @@ int main(int argc, char** argv) {
         if (const char* p = arg_value(argc, argv, "--card-bridge")) opts.card_bridge_spec = p;
         if (const char* p = arg_value(argc, argv, "--out-buffer"))
             opts.out_buffer = static_cast<unsigned>(std::strtoul(p, nullptr, 10));
+        if (const char* p = arg_value(argc, argv, "--out-device-buffer"))
+            opts.out_device_buffer = static_cast<unsigned>(std::strtoul(p, nullptr, 10));
         if (const char* p = arg_value(argc, argv, "--card-block"))
             opts.card_block = static_cast<unsigned>(std::strtoul(p, nullptr, 10));
         if (const char* p = arg_value(argc, argv, "--xlive-dir")) opts.xlive_dir = p;

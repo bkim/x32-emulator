@@ -80,11 +80,15 @@ All sizes are sample frames at 48 kHz (48 = 1 ms).
 | --- | --- | --- |
 | `CARD_BUFFER` | 2048 | Input buffer before the console (holds at most 4x). `1024` gives less delay with less margin. |
 | `CARD_BLOCK` | 64 | Frames per packet between engine and bridge. `1` is the original protocol. |
-| `OUT_BUFFER` | 4096 | Output audio queued after the console. |
+| `OUT_BUFFER` | 1024 | Output audio queued after the console (512 to 12288). |
+| `OUT_DEVICE_BUFFER` | 256 | Each of CoreAudio's three buffers after that (128 to 1024). |
 
-`OUT_BUFFER` delays what you hear, on top of CoreAudio's own buffers. In a test
-on an M3 Max, 4096 had no output dropouts after boot, 2048 about 3 a second and
-1536 about 8. `STATS=file` writes the engine's counters, including
+Together the output buffers queue `OUT_BUFFER` + 3 x `OUT_DEVICE_BUFFER` frames:
+1792 (37 ms) by default, before the audio device's own delay. On an M3 Max the
+defaults, and also 512 with 128 (19 ms), had no output dropouts after boot in a
+30-second test. If you hear dropouts, raise them; `OUT_BUFFER=4096
+OUT_DEVICE_BUFFER=1024` (149 ms) is the most cautious setting tested.
+`STATS=file` writes the engine's counters, including
 `out_underruns` (which also counts the silent boot period).
 
 The bridge packet is `u32 magic 'CRD2', seq, frames, channels=32`, then
@@ -108,6 +112,11 @@ made on the console, such as the other fader of a linked pair.
   timers up to 1 ms, so meter levels refreshed only about once a second.
 - The DSP server answers QEMU's reads every 16 sample frames instead of up to
   every 256 (`src/dsp/serve_slices.h`).
+- Each control word from the console advances the DSPs only 512 cycles. The
+  engine now runs steps that short on one thread instead of waking the second
+  DSP's thread. On an M3 Max this cut the audio loop's load from 88% to 61% of
+  real time and its longest stall from about 16 ms to 5 ms, which is what makes
+  the small output buffers possible.
 
 Rebuild QEMU after pulling changes to `qemu/`.
 

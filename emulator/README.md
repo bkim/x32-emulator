@@ -126,6 +126,17 @@ made on the console, such as the other fader of a linked pair.
   bursts of words (meter reads, fader moves) made it finish late, and the
   output repeated 8 old samples: about one to two clicks a second. With the
   extra cycles a 3-minute test recording had none.
+
+- The audio no longer stops while DSP code is compiled. The engine translates DSP
+  code to native code with the C++ compiler, and used to do that on the audio
+  thread whenever the firmware reached code it had not seen, such as a new
+  effect type: a pause of 2 to 4 seconds each time. The FX DSP's effects are
+  reached only through jump tables, so the engine now also compiles what lies
+  between the parts it can reach, once, at boot (`jit_fill_gaps`). Anything
+  still missed is compiled on another thread (`jit_background`) and interpreted
+  meanwhile, which can stutter but does not stop. The first start after a
+  firmware or engine change takes a few seconds longer; results are kept in
+  `x32_jit_cache` in the temporary directory, or in `X32_JIT_CACHE`.
 - The engine no longer keeps every word the DSPs send to the console. That list
   grew by about 0.6 GB an hour, and each time it had to move, the audio could
   drop out.
@@ -151,10 +162,13 @@ c++ -std=c++17 tools/test_serve_slices.cpp -o /tmp/t_slices && /tmp/t_slices
 c++ -std=c++17 -Itools tools/test_card_bridge.cpp -o /tmp/t_ring && /tmp/t_ring
 c++ -std=c++17 -O2 tools/card_bridge_mac.cpp -framework CoreAudio -framework CoreFoundation -o /tmp/card_bridge
 python3 tools/test_card_bridge.py /tmp/card_bridge
-# after a build in build/, which generates a header this one needs
+# after a build in build/, which generates a header these two need
 c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
   tools/test_fp_rounding.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
   src/ldr/*.cpp -o /tmp/t_fp && /tmp/t_fp
+c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
+  tools/test_jit_background.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
+  src/ldr/*.cpp -o /tmp/t_jit && /tmp/t_jit
 ```
 
 With an emulator running as `CARD=tones` on a throwaway SD image (it changes

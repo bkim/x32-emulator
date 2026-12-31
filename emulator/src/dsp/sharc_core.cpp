@@ -138,6 +138,7 @@ void SharcCore::reset() {
     ep0_cp = 0;
     ep0_dmac = 0;
     jit_cb = &kJitCallbacks;
+    jit_run = nullptr;
     drop_jit();
     jit_in_cfg.clear();
     jit_is_leader.clear();
@@ -145,6 +146,7 @@ void SharcCore::reset() {
     jit_miss_steps = 0;
     jit_pending_recompile = false;
     jit_recompiles = 0;
+    jit_job.reset();
     const char* nj = std::getenv("X32_NO_JIT");
     jit_disabled = (nj && *nj && std::strcmp(nj, "0") != 0);
 }
@@ -3606,7 +3608,17 @@ bool SharcCore::compile_jit() {
     return jit_compile(*this);
 }
 
+// Switches to the code a background compile produced, if it is ready and still matches memory.
+void SharcCore::finish_jit_job() {
+    if (!jit_job->done.load(std::memory_order_acquire)) return;
+    if (jit_job->build.no_compiler) jit_disabled = true;
+    // Code that changed meanwhile is compiled again; a failed compile is not retried.
+    if (jit_job->ok && !jit_job->build.install(*this)) jit_pending_recompile = true;
+    jit_job.reset();
+}
+
 void SharcCore::drop_jit() const {
+    if (jit_run) jit_fill_gaps = false;
     jit_dirty = true;
     jit_run = nullptr;
 }
@@ -3777,6 +3789,9 @@ std::uint64_t SharcCore::run_cycles_interp(std::uint64_t budget,
 }
 
 namespace {
+// Each effect type can bring new code. The limit only guards against compiling forever.
+constexpr std::uint32_t kMaxRecompiles = 64;
+
 // Float results follow MODE1 bit 15 (TRUNC) for as long as DSP code runs on this thread.
 // The console firmware sets it on both DSPs. The hardware keeps 40-bit registers and drops the
 // low 8 bits on a 32-bit store, so an envelope step smaller than one 32-bit unit still moves
@@ -3808,6 +3823,8 @@ std::uint64_t SharcCore::run_cycles(std::uint64_t budget) {
     last_error = Result::ok;
     std::uint64_t total_done = 0;
 
+    if (__builtin_expect(jit_job != nullptr, 0)) finish_jit_job();
+
     while (total_done < budget) {
         if (!jit_run || jit_dirty) {
             return total_done + run_cycles_interp(budget - total_done, false);
@@ -3837,7 +3854,8 @@ std::uint64_t SharcCore::run_cycles(std::uint64_t budget) {
         if (jit_dirty) {
             jit_miss_steps = 0;
             jit_pending_recompile = false;
-            if (jit_recompiles < 16 && compile_jit()) {
+            jit_job.reset(); // it may predate this change
+            if (jit_recompiles < kMaxRecompiles && compile_jit()) {
                 ++jit_recompiles;
                 continue;
             }
@@ -3858,11 +3876,15 @@ std::uint64_t SharcCore::run_cycles(std::uint64_t budget) {
         if (uncompiled) jit_miss_steps += step_got;
         if (idle || last_error != Result::ok) return total_done;
         if (jit_pending_recompile && jit_miss_steps >= 65536 &&
-            jit_recompiles < 16) {
+            jit_recompiles < kMaxRecompiles && !jit_job) {
             jit_miss_steps = 0;
             jit_pending_recompile = false;
             ++jit_recompiles;
-            compile_jit();
+            if (jit_background) {
+                jit_job = std::make_shared<JitJob>(*this);
+            } else {
+                compile_jit();
+            }
         }
     }
     return total_done;

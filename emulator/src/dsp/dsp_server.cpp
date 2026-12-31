@@ -2485,6 +2485,8 @@ int run_dsp_server(const DspServerOptions& opts) {
         bool in_hs[2] = {false, false};
 
         const bool rt_paced = (st.use_ring || st.use_in_ring);
+        st.dsp[0].jit_background = st.dsp[1].jit_background = rt_paced;
+        st.dsp[1].jit_fill_gaps = true;
         auto rt_origin = std::chrono::steady_clock::now();
         std::uint64_t rt_base_frames = 0;
         bool rt_clock_started = false;

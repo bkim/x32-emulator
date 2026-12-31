@@ -202,7 +202,7 @@ bool inst_uses_simd(const SharcCore::DecodedInst& di) {
     }
 }
 
-bool is_static_pure_spin(const SharcCore& core,
+bool is_static_pure_spin(const JitBuild& core,
                           const std::vector<std::uint8_t>& in_cfg,
                           const std::vector<std::uint8_t>& loop_end_flag,
                           std::uint32_t b0,
@@ -492,7 +492,7 @@ void inst_flag_io(const SharcCore::DecodedInst& di, unsigned& reads,
 }
 
 std::vector<std::uint8_t> compute_block_flag_liveness(
-    const SharcCore& core, std::uint32_t b0, std::uint32_t b1,
+    const JitBuild& core, std::uint32_t b0, std::uint32_t b1,
     bool has_t13a) {
     const std::size_t n = b1 - b0 + 1;
     if (has_t13a) return std::vector<std::uint8_t>(n, kFlagAll);
@@ -510,7 +510,7 @@ std::vector<std::uint8_t> compute_block_flag_liveness(
 }
 
 std::vector<std::uint8_t> compute_loop_body_flag_liveness(
-    const SharcCore& core, std::uint32_t b0, std::uint32_t lend,
+    const JitBuild& core, std::uint32_t b0, std::uint32_t lend,
     bool has_t13a) {
     const std::size_t n = lend - b0 + 1;
     if (has_t13a) return std::vector<std::uint8_t>(n, kFlagAll);
@@ -1400,7 +1400,7 @@ struct RawMemPlan {
     std::string circ_raw_cond;
 };
 
-RawMemPlan analyze_raw_mem(const SharcCore& core, std::uint32_t b_lo, std::uint32_t b_hi,
+RawMemPlan analyze_raw_mem(const JitBuild& core, std::uint32_t b_lo, std::uint32_t b_hi,
                            int simd_mode, const std::string& body, bool is_loop, bool want_circ) {
     RawMemPlan plan;
     const std::uint32_t span = b_hi - b_lo + 1u;
@@ -1703,13 +1703,73 @@ RawMemPlan analyze_raw_mem(const SharcCore& core, std::uint32_t b_lo, std::uint3
 
 } // namespace
 
+JitBuild::JitBuild(const SharcCore& core) {
+    // Not sync_all_ram_pm(): that would mark all memory as holding code, and the core's data
+    // writes would all take the slow path from then on.
+    pm = core.pm;
+    pm_page_valid = core.pm_page_valid;
+    dm = core.dm;
+    is_code = core.is_code;
+    fill_gaps = core.jit_fill_gaps;
+    seeds.push_back(core.pc);
+    seeds.insert(seeds.end(), core.pcstack.begin(), core.pcstack.end());
+    for (const auto& lp : core.loops) {
+        seeds.push_back(lp.start);
+        seeds.push_back(lp.end + 1);
+    }
+    seeds.insert(seeds.end(), core.jit_extra_seeds.begin(), core.jit_extra_seeds.end());
+}
+
+// Brings pm[a] up to date from the 32-bit view of the same memory.
+void JitBuild::load_word(std::uint32_t a) {
+    if (pm_page_valid[a >> SharcCore::kPageShift]) return;
+    const std::uint32_t base = SharcCore::block_base(a);
+    const std::uint32_t off = (a - base) * 6;
+    std::uint64_t w = 0;
+    std::memcpy(&w, reinterpret_cast<const std::uint8_t*>(&dm[base]) + off, 6);
+    pm[a] = w;
+}
+
+bool JitBuild::install(SharcCore& core) {
+    for (std::uint32_t a = SharcCore::kRamBase; a < SharcCore::kMemWords; ++a) {
+        if (!in_cfg[a]) continue;
+        core.ensure_pm_valid(a);
+        if (core.pm[a] != pm[a]) return false;
+    }
+    core.jit_run = run;
+    core.jit_dirty = false;
+    core.jit_has_t13a = has_t13a;
+    core.jit_in_cfg = std::move(in_cfg);
+    core.jit_is_leader = std::move(is_leader);
+    return true;
+}
+
+JitJob::JitJob(const SharcCore& core) : build(core) {
+    thread_ = std::thread([this] {
+        ok = build.build();
+        done.store(true, std::memory_order_release);
+    });
+}
+
+JitJob::~JitJob() {
+    if (thread_.joinable()) thread_.join();
+}
+
 bool jit_compile(SharcCore& core) {
     if (core.jit_disabled) return false;
+    JitBuild b(core);
+    const bool ok = b.build();
+    if (b.no_compiler) core.jit_disabled = true;
+    return ok && b.install(core);
+}
 
-    std::vector<std::uint8_t> in_cfg(SharcCore::kMemWords, 0);
+bool JitBuild::build() {
+    const JitBuild& core = *this;
+
+    in_cfg.assign(SharcCore::kMemWords, 0);
     std::vector<std::uint8_t> loop_end_flag(SharcCore::kMemWords, 0);
     std::vector<std::uint32_t> loop_end_count(SharcCore::kMemWords, 0);
-    std::vector<std::uint8_t> is_leader(SharcCore::kMemWords, 0);
+    is_leader.assign(SharcCore::kMemWords, 0);
     std::vector<LoopDesc> cand_loops;
 
     std::vector<std::uint32_t> q;
@@ -1721,15 +1781,9 @@ bool jit_compile(SharcCore& core) {
     };
 
     for (std::uint32_t a = 0x90000; a < 0x90100; a += 4) push_seed(a);
-    core.ensure_pm_valid(0x90100);
+    load_word(0x90100);
     if (core.pm[0x90100] != 0) push_seed(0x90100);
-    push_seed(core.pc);
-    for (std::uint32_t a : core.pcstack) push_seed(a);
-    for (const auto& lp : core.loops) {
-        push_seed(lp.start);
-        push_seed(lp.end + 1);
-    }
-    for (std::uint32_t a : core.jit_extra_seeds) push_seed(a);
+    for (std::uint32_t a : seeds) push_seed(a);
     for (std::uint32_t a = SharcCore::kRamBase; a < SharcCore::kMemWords; ++a) {
         if (core.is_code[a]) {
             in_cfg[a] = 1;
@@ -1739,14 +1793,28 @@ bool jit_compile(SharcCore& core) {
     }
 
     std::vector<std::uint8_t> vis(SharcCore::kMemWords, 0);
-    bool has_t13a = false;
+    has_t13a = false;
 
-    for (std::size_t qi = 0; qi < q.size(); ++qi) {
+    // Queues the next unvisited word between reached parts of the program block.
+    std::uint32_t gap_scan = 0x90100, last_reached = 0;
+    auto push_gap = [&]() -> bool {
+        for (; gap_scan < last_reached; ++gap_scan) {
+            load_word(gap_scan);
+            if (!vis[gap_scan] && core.pm[gap_scan] != 0) {
+                push_seed(gap_scan);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (std::size_t qi = 0; qi < q.size() || (fill_gaps && push_gap()); ++qi) {
         const std::uint32_t a = q[qi];
         if (!SharcCore::in_ram48(a) || vis[a]) continue;
         vis[a] = 1;
+        load_word(a);
+        if (a < SharcCore::kDecodeEnd) last_reached = std::max(last_reached, a);
         in_cfg[a] = 1;
-        core.ensure_pm_valid(a);
         SharcCore::DecodedInst di{};
         SharcCore::decode_word(core.pm[a], di);
         const std::uint64_t inst = di.raw;
@@ -1989,11 +2057,8 @@ bool jit_compile(SharcCore& core) {
         std::lock_guard<std::mutex> lk(jit_cache_mu());
         auto it = jit_loaded_map().find(h1 ^ h2);
         if (it != jit_loaded_map().end()) {
-            core.jit_run = it->second;
-            core.jit_dirty = false;
-            core.jit_has_t13a = has_t13a;
-            core.jit_in_cfg = std::move(in_cfg);
-            core.jit_is_leader = std::move(jit_leaders);
+            run = it->second;
+            is_leader = std::move(jit_leaders);
             return true;
         }
     }
@@ -2044,7 +2109,7 @@ bool jit_compile(SharcCore& core) {
             if (!g_warned_no_cxx.exchange(true)) {
                 std::fprintf(stderr, "x32dsp: no C++ compiler in PATH/CXX; falling back to interpreter\n");
             }
-            core.jit_disabled = true;
+            no_compiler = true;
             return false;
         }
         char hdr_tag[32];
@@ -2968,11 +3033,8 @@ bool jit_compile(SharcCore& core) {
         std::lock_guard<std::mutex> lk(jit_cache_mu());
         jit_loaded_map()[h1 ^ h2] = fn;
     }
-    core.jit_run = fn;
-    core.jit_dirty = false;
-    core.jit_has_t13a = has_t13a;
-    core.jit_in_cfg = std::move(in_cfg);
-    core.jit_is_leader = std::move(jit_leaders);
+    run = fn;
+    is_leader = std::move(jit_leaders);
     return true;
 }
 

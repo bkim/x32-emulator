@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -208,6 +209,14 @@ struct SharcCore {
     Result jit_step_one();
     std::uint64_t run_cycles_interp(std::uint64_t budget, bool stop_on_compiled);
     std::uint32_t jit_recompiles = 0;
+    // Compile newly reached code on another thread and interpret it until that is done, so the
+    // audio does not wait for the compiler. For engines that run in real time.
+    bool jit_background = false;
+    std::shared_ptr<struct JitJob> jit_job;
+    // Also compile what lies between reachable parts of the program: the FX DSP's effects are
+    // reached only through jump tables. Turned off if compiled code is ever overwritten.
+    mutable bool jit_fill_gaps = false;
+    void finish_jit_job();
 
     enum DecodeKind : std::uint8_t {
         DK_INVALID = 0,

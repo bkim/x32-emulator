@@ -26,6 +26,77 @@ x32emu mk-sd   X32_Firmware_4.13.update run/sd_core.img          # build 128 MB 
 x32emu mk-elf  X32_Firmware_4.13.update run4/dcpapp.elf          # build ARM926 ELF + boot config
 ```
 
+## macOS: run script, multichannel input, and remote editors
+
+These additions are specific to this fork.
+
+### Quick start
+
+From `emulator/`, with the firmware update file in `firmware/` at the top of the
+repository (that folder is git-ignored):
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target x32emu x32panel
+sh qemu/build_qemu.sh
+sh tools/run_x32_mac.sh              # Ctrl-C to stop; --no-panel for no window
+```
+
+If QEMU's configure step reports a missing Python module (`distlib`, `tomli`),
+install it for that Python or configure QEMU once with `--python=...`.
+
+The script keeps an SD card image in `run/sd_mac.img`, so console settings
+persist. It boots as an M32; set `MODEL=X32` for an X32. Other settings are
+environment variables, listed at the top of the script.
+
+### 16-channel input from a DAW
+
+Install a loopback device such as BlackHole 16ch, set it to 48 kHz, send your
+DAW's tracks to it, then:
+
+```sh
+CARD="BlackHole 16ch" sh tools/run_x32_mac.sh
+```
+
+Channels 1-16 of the device appear as Card 1-16; select them on the console
+under Routing > Inputs (or User In). Use a different device for the DAW's own
+input, or it will feed back. `CARD=tones` sends a test tone on each channel.
+
+`tools/card_bridge_mac.cpp` connects the device to the engine's
+`--card-bridge` TCP port. Every 10 seconds it logs dropped frames and
+underruns; frames dropped while the console boots are expected.
+
+### X32-Edit / M32-Edit
+
+Point the editor at `127.0.0.1`. `tools/osc_relay.py` sits between it and QEMU
+and does two things: it replaces the console's private address in replies, and
+it renews the editor's subscriptions every 8 seconds. M32-Edit was seen to send
+no `/renew` to the emulator, which froze its meters after about 25 seconds.
+
+### Timing fixes
+
+- `qemu/patch_clock.py`: QEMU's i.MX25 clock reset value gave half the timer
+  rate the real bootloader leaves, so the firmware ran its timers at half speed.
+- `qemu/patch_poll.py`: without `ppoll` (macOS), QEMU rounded microsecond
+  timers up to 1 ms, so meter levels refreshed only about once a second.
+- The DSP server answers QEMU's reads every 16 sample frames instead of up to
+  every 256 (`src/dsp/serve_slices.h`).
+
+Rebuild QEMU after pulling changes to `qemu/`.
+
+### Tests
+
+```sh
+python3 tools/test_osc_relay.py
+c++ -std=c++17 tools/test_serve_slices.cpp -o /tmp/t_slices && /tmp/t_slices
+c++ -std=c++17 -Itools tools/test_card_bridge.cpp -o /tmp/t_ring && /tmp/t_ring
+c++ -std=c++17 -O2 tools/card_bridge_mac.cpp -framework CoreAudio -framework CoreFoundation -o /tmp/card_bridge
+python3 tools/test_card_bridge.py /tmp/card_bridge
+```
+
+With an emulator running as `CARD=tones` on a throwaway SD image (it changes
+input routing), `python3 tools/card_input_check.py` checks all 16 levels.
+
 ## Build
 
 ```sh

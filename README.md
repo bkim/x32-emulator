@@ -7,6 +7,8 @@ Full-system hardware emulator for the Behringer X32 / Midas M32 digital mixing c
 
 ---
 
+> **macOS in this fork:** a run script, 16-channel input from a DAW, and timing fixes. See [emulator/README.md](emulator/README.md#macos-run-script-multichannel-input-and-remote-editors).
+
 ## Easy Start (For Everyone — No Terminal Needed!)
 
 1. **Open `x32launcher`** (native desktop app — no browser needed):

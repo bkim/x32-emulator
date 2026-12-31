@@ -18,7 +18,7 @@
 # keeps the engine at real time.
 #
 # Build first (from emulator/):
-#   cmake -S . -B build && cmake --build build
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
 #   sh qemu/build_qemu.sh
 # BUILD selects another build directory. Put the firmware update file in
 # firmware/ at the top of the repository, or set FIRMWARE.

@@ -23,6 +23,8 @@ brew install --cask blackhole-16ch     # carries audio from Reaper to the emulat
 
 Restart the Mac if the BlackHole installer asks for it.
 
+BlackHole 16ch carries up to 16 tracks. For up to 32, install `blackhole-64ch` instead and choose **BlackHole 64ch** wherever the steps below say BlackHole 16ch.
+
 **2. Build the app.** The first build also downloads and builds QEMU, which takes several minutes.
 
 ```sh
@@ -42,9 +44,9 @@ Drag **X32 Emulator** from the folder that opens to Applications.
 
 - In Audio MIDI Setup, set BlackHole 16ch to 48,000 Hz. Leave the Mac's own sound output on your speakers or headphones.
 - In Reaper's audio device settings, choose BlackHole 16ch as the output device, but not as the input device, at 48000 Hz.
-- In each track's routing window, turn off the master send and add a hardware output: BlackHole channel 1 for the first track, 2 for the second, up to 16.
+- In each track's routing window, turn off the master send and add a hardware output: BlackHole channel 1 for the first track, 2 for the second, up to 16 (or 32 with BlackHole 64ch).
 
-**6. Route and mix.** On the console, open **Routing > Inputs** and set 1-8 to **Card 1-8** and 9-16 to **Card 9-16**. Press play in Reaper, raise the main fader, and you should hear the mix.
+**6. Route and mix.** On the console, open **Routing > Inputs** and set 1-8 to **Card 1-8** and 9-16 to **Card 9-16** (with BlackHole 64ch, also 17-24 and 25-32). Press play in Reaper, raise the main fader, and you should hear the mix.
 
 **7. Optional: use M32-Edit or X32-Edit.** Install the editor from Midas or Behringer on the same Mac and connect it to the IP address `127.0.0.1`. If it asks which way to synchronize, take the settings from the console. You can do step 6 from there, and hide the emulator's own console window in the app.
 

@@ -15,8 +15,8 @@
 #
 # Multichannel input: CARD="BlackHole 16ch" feeds that device into the emulated
 # expansion card (channels 1-16 = Card 1-16; route them on the console under
-# Routing > Inputs). CARD=tones sends test tones instead. Needs AUDIO_OUT, which
-# keeps the engine at real time.
+# Routing > Inputs). "BlackHole 64ch" gives all 32. CARD=tones sends test tones
+# on channels 1-16 instead. Needs AUDIO_OUT, which keeps the engine at real time.
 #
 # Build first (from emulator/):
 #   sh tools/build_mac.sh

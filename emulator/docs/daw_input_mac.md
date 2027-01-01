@@ -13,7 +13,8 @@ maintained and does not support Apple Silicon Macs, so use BlackHole.)
 
 ## 1. Install BlackHole
 
-Get the **16ch** version, either with [Homebrew](https://brew.sh):
+Get the **16ch** version for up to 16 tracks (for up to 32, see
+[More than 16 channels](#more-than-16-channels)), either with [Homebrew](https://brew.sh):
 
 ```sh
 brew install --cask blackhole-16ch
@@ -102,8 +103,24 @@ before.
 
 ## More than 16 channels
 
-The emulated card has 32 channels, and the bridge passes on up to 32 from the
-device, so BlackHole 64ch (`blackhole-64ch`) should give 32. This has not been
-tested.
+The emulated card has 32 channels. To use them all, install the **64ch** version
+of BlackHole (Homebrew has no 32ch version):
+
+```sh
+brew install --cask blackhole-64ch
+```
+
+It can be installed next to BlackHole 16ch. Then follow the steps above with
+these differences:
+
+- Use **BlackHole 64ch** wherever they say BlackHole 16ch: the 48 kHz setting, the
+  DAW's output device, and **Card inputs from** in the app or
+  `CARD="BlackHole 64ch"` in Terminal.
+- Send the tracks to outputs 1 to 32. Channels 33 to 64 are ignored.
+- Under **Routing > Inputs**, also set **17-24** to **Card 17-24** and **25-32** to
+  **Card 25-32**.
+
+All 32 card channels have been checked with test tones sent straight to the card,
+but not yet with BlackHole 64ch itself.
 
 The buffer settings are described in the [README](../README.md#buffers).

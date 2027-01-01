@@ -91,7 +91,7 @@ macOS blocks a copy downloaded by someone else. Share the script instead. If you
 do pass the app on, note that it contains QEMU (GPLv2) and other open source
 libraries, whose licences then apply.
 
-### 16-channel input from a DAW
+### 16- or 32-channel input from a DAW
 
 **[Step-by-step guide for Reaper and other DAWs](docs/daw_input_mac.md).** In
 short: install BlackHole 16ch, set it to 48 kHz, send your DAW's tracks to it,
@@ -102,8 +102,10 @@ CARD="BlackHole 16ch" sh tools/run_x32_mac.sh
 ```
 
 Channels 1-16 of the device appear as Card 1-16; select them on the console
-under Routing > Inputs (or User In). Use a different device for the DAW's own
-input, or it will feed back. `CARD=tones` sends a test tone on each channel.
+under Routing > Inputs (or User In). For up to 32 channels, install BlackHole
+64ch and use `CARD="BlackHole 64ch"`; its first 32 channels are Card 1-32.
+Use a different device for the DAW's own input, or it will feed back.
+`CARD=tones` sends a test tone on each of channels 1-16.
 
 `tools/card_bridge_mac.cpp` connects the device to the engine's
 `--card-bridge` TCP port, sending audio in blocks. Every 10 seconds it logs dropped frames and

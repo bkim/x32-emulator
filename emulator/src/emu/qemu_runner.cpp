@@ -132,7 +132,7 @@ QemuRunResult run_imx25(const std::string& qemu_path,
     }
     cmd << " -no-reboot";
     for (const auto& a : extra_args) {
-        cmd << " " << a;
+        cmd << " " << quote(a);  // the SD card's path may contain spaces
     }
     result.command = cmd.str();
 

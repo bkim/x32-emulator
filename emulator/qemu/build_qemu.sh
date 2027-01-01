@@ -23,7 +23,15 @@ fi
 
 cd "$QEMU_DIR"
 if [ ! -f build/build.ninja ]; then
-    ./configure --target-list=arm-softmmu \
+    # QEMU's configure needs distlib and tomli, which neither Apple's nor Homebrew's Python is
+    # sure to have. Put them in an environment of their own instead of installing them.
+    if [ -z "${PYTHON:-}" ] && [ "$(uname -s)" = "Darwin" ]; then
+        /usr/bin/python3 -m venv "$QEMU_DIR/build-python"
+        "$QEMU_DIR/build-python/bin/python3" -m pip install --quiet \
+            --disable-pip-version-check distlib tomli
+        PYTHON="$QEMU_DIR/build-python/bin/python3"
+    fi
+    ./configure ${PYTHON:+--python="$PYTHON"} --target-list=arm-softmmu \
         --disable-docs --disable-tools --disable-guest-agent \
         --disable-sdl --disable-gtk --disable-opengl \
         --disable-brlapi --disable-curl --disable-libssh --disable-capstone \

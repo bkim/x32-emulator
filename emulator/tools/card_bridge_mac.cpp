@@ -10,6 +10,8 @@
 #include <CoreAudio/CoreAudio.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -193,6 +195,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "card-bridge: cannot connect to %s\n", target.c_str());
         return 1;
     }
+
+    // This loop carries the audio, so ordinary work must not hold it up. A QoS class would have
+    // no effect in a background process.
+    sched_param sp{};
+    sp.sched_priority = sched_get_priority_max(SCHED_RR);
+    if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) != 0)
+        std::fprintf(stderr, "card-bridge: could not raise the thread priority\n");
 
     Header head{};
     std::vector<float> from_console;

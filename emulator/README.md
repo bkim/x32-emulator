@@ -140,6 +140,9 @@ made on the console, such as the other fader of a linked pair.
 - The engine no longer keeps every word the DSPs send to the console. That list
   grew by about 0.6 GB an hour, and each time it had to move, the audio could
   drop out.
+- On macOS the threads that compute the audio (both DSPs and the card bridge)
+  run at a fixed priority of 47 instead of the default 31, so that other work on
+  the Mac is less likely to hold them up. `ps -M -p PID` shows it.
 
 Rebuild QEMU after pulling changes to `qemu/`.
 

@@ -63,7 +63,8 @@ constexpr SockHandle kInvalidSock = -1;
 #ifdef __APPLE__
 #include <AudioToolbox/AudioQueue.h>
 #include <CoreAudio/CoreAudio.h>
-#include <pthread/qos.h>
+#include <pthread.h>
+#include <sched.h>
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
@@ -657,7 +658,12 @@ void raise_audio_thread_priority() {
 #ifdef _WIN32
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #elif defined(__APPLE__)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // A fixed priority: macOS accepts a QoS class from a background process like this one, but
+    // leaves the thread at the default priority.
+    struct sched_param sp{};
+    sp.sched_priority = sched_get_priority_max(SCHED_RR);
+    if (::pthread_setschedparam(::pthread_self(), SCHED_RR, &sp) != 0)
+        std::fprintf(stderr, "dsp-server: could not raise the audio thread priority\n");
 #elif defined(__linux__)
     struct sched_param sp{};
     sp.sched_priority = 20;
@@ -665,6 +671,14 @@ void raise_audio_thread_priority() {
         // Unprivileged fallback: raise thread nice priority gently if permitted.
         ::setpriority(PRIO_PROCESS, 0, -5);
     }
+#endif
+}
+
+// The threads that compute the audio. Only macOS: SCHED_RR on Linux could starve other work,
+// since these are busy most of the time.
+void raise_engine_thread_priority() {
+#ifdef __APPLE__
+    raise_audio_thread_priority();
 #endif
 }
 
@@ -1817,7 +1831,11 @@ public:
     std::uint64_t next_sport = kSampleSteps;
 
     explicit ParallelCoSimRunner(CoSimState& s) : st(s) {
-        fx_thread_ = std::thread([this] { worker_loop(); });
+        const bool real_time = st.use_ring || st.use_in_ring;
+        fx_thread_ = std::thread([this, real_time] {
+            if (real_time) raise_engine_thread_priority();
+            worker_loop();
+        });
     }
 
     ~ParallelCoSimRunner() {
@@ -2487,6 +2505,7 @@ int run_dsp_server(const DspServerOptions& opts) {
         const bool rt_paced = (st.use_ring || st.use_in_ring);
         st.dsp[0].jit_background = st.dsp[1].jit_background = rt_paced;
         st.dsp[1].jit_fill_gaps = true;
+        if (rt_paced) raise_engine_thread_priority();
         auto rt_origin = std::chrono::steady_clock::now();
         std::uint64_t rt_base_frames = 0;
         bool rt_clock_started = false;

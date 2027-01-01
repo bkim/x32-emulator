@@ -83,7 +83,7 @@ The app runs the same `run_x32_mac.sh`. Settings without a control in the
 window can be set with, for example:
 
 ```sh
-defaults write org.x32emu.console Environment -dict CARD_BUFFER 1024 OUT_TAP main
+defaults write org.x32emu.console Environment -dict CARD_BUFFER 1024
 ```
 
 The app is built for the kind of Mac it is built on, and it still needs Apple's
@@ -115,7 +115,8 @@ underruns; frames dropped while the console boots are expected.
 
 The script sends the console's monitor bus to your audio device, so solo works;
 with nothing soloed it plays the console's monitor source. `OUT_TAP=main` sends
-the main mix instead.
+the main mix instead. In the app, choose either one under **Listen to** before
+pressing Start.
 
 ### Buffers
 

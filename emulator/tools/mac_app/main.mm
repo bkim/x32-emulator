@@ -18,6 +18,8 @@
 
 static NSString* const kNoInput = @"None";
 static NSString* const kTones = @"Test tones";
+static NSString* const kMonitor = @"Monitor bus (follows solo)";
+static NSString* const kMain = @"Main LR bus";
 
 // Names of the audio devices that have inputs.
 static NSArray<NSString*>* InputDevices() {
@@ -56,6 +58,7 @@ static NSArray<NSString*>* InputDevices() {
     NSTextField* status_;
     NSTextField* firmware_;
     NSPopUpButton* input_;
+    NSPopUpButton* output_;
     NSPopUpButton* model_;
     NSButton* choose_;
     NSButton* panel_;
@@ -90,7 +93,8 @@ static NSArray<NSString*>* InputDevices() {
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
     NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
-    [d registerDefaults:@{@"Input" : kNoInput, @"Model" : @"M32", @"ShowConsole" : @YES}];
+    [d registerDefaults:@{@"Input" : kNoInput, @"Output" : @"monitor", @"Model" : @"M32",
+                           @"ShowConsole" : @YES}];
     NSString* custom = [d stringForKey:@"SupportDir"];
     dir_ = custom ? [NSURL fileURLWithPath:custom isDirectory:YES]
                   : [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
@@ -156,6 +160,8 @@ static NSArray<NSString*>* InputDevices() {
     choose_ = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(chooseFirmware:)];
     input_ = [self popup:[@[ kNoInput, kTones ] arrayByAddingObjectsFromArray:InputDevices()]
                 selected:[d stringForKey:@"Input"]];
+    output_ = [self popup:@[ kMonitor, kMain ]
+                 selected:[[d stringForKey:@"Output"] isEqual:@"main"] ? kMain : kMonitor];
     model_ = [self popup:@[ @"M32", @"X32" ] selected:[d stringForKey:@"Model"]];
     panel_ = [NSButton checkboxWithTitle:@"Show the console window" target:self
                                   action:@selector(save:)];
@@ -167,6 +173,7 @@ static NSArray<NSString*>* InputDevices() {
     NSGridView* grid = [NSGridView gridViewWithViews:@[
         @[ [NSTextField labelWithString:@"Firmware:"], fw ],
         @[ [NSTextField labelWithString:@"Card inputs from:"], input_ ],
+        @[ [NSTextField labelWithString:@"Listen to:"], output_ ],
         @[ [NSTextField labelWithString:@"Console:"], model_ ],
         @[ NSGridCell.emptyContentView, panel_ ],
     ]];
@@ -183,7 +190,7 @@ static NSArray<NSString*>* InputDevices() {
     [status_.heightAnchor constraintGreaterThanOrEqualToConstant:50].active = YES;
 
     window_ = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, 460, 280)
+        initWithContentRect:NSMakeRect(0, 0, 460, 310)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskMiniaturizable
                     backing:NSBackingStoreBuffered defer:NO];
@@ -198,7 +205,7 @@ static NSArray<NSString*>* InputDevices() {
 
 - (void)refresh {
     firmware_.stringValue = self.firmwareURL.lastPathComponent ?: @"none chosen";
-    for (NSControl* c in @[ choose_, input_, model_, panel_ ]) c.enabled = !pid_;
+    for (NSControl* c in @[ choose_, input_, output_, model_, panel_ ]) c.enabled = !pid_;
     start_.title = pid_ ? @"Stop" : @"Start";
     start_.enabled = !stopping_ && (pid_ || self.firmwareURL);
     if (!pid_ && !status_.stringValue.length)
@@ -208,9 +215,13 @@ static NSArray<NSString*>* InputDevices() {
               @"download it from Behringer or Midas.";
 }
 
+// The bus that goes to the Mac's sound output, as OUT_TAP names it.
+- (NSString*)outputTap { return [output_.titleOfSelectedItem isEqual:kMain] ? @"main" : @"monitor"; }
+
 - (void)save:(id)sender {
     NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
     [d setObject:input_.titleOfSelectedItem forKey:@"Input"];
+    [d setObject:self.outputTap forKey:@"Output"];
     [d setObject:model_.titleOfSelectedItem forKey:@"Model"];
     [d setBool:panel_.state == NSControlStateValueOn forKey:@"ShowConsole"];
 }
@@ -319,6 +330,7 @@ static NSArray<NSString*>* InputDevices() {
     env[@"QEMU"] = [helpers stringByAppendingPathComponent:@"qemu-system-arm"];
     env[@"FIRMWARE"] = self.firmwareURL.path;
     env[@"SD"] = self.sdURL.path;
+    env[@"OUT_TAP"] = self.outputTap;
     env[@"MODEL"] = model_.titleOfSelectedItem;
     env[@"STATS"] = [self file:@"engine_stats.txt"].path;
     NSString* input = input_.titleOfSelectedItem;

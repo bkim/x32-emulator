@@ -7,7 +7,52 @@ Full-system hardware emulator for the Behringer X32 / Midas M32 digital mixing c
 
 ---
 
-> **macOS in this fork:** a run script, 16-channel input from a DAW, and timing fixes. See [emulator/README.md](emulator/README.md#macos-run-script-multichannel-input-and-remote-editors).
+> **On an Apple Silicon Mac?** This fork adds a double-clickable app, multitrack input from Reaper or another DAW, and remote control with M32-Edit / X32-Edit. Start with the [Apple Silicon quick start](#apple-silicon-mac-quick-start-with-reaper-and-m32-edit).
+
+## Apple Silicon Mac: Quick Start with Reaper and M32-Edit
+
+Play a multitrack recording through the emulated console and mix it, with no hardware. You build the app once with a script and then start it with a double click. You need to paste a few commands into Terminal.
+
+**1. Install the tools.** If you don't have [Homebrew](https://brew.sh), install it first. Then:
+
+```sh
+xcode-select --install     # Apple's command line tools; skip if already installed
+brew install cmake ninja pkgconf glib pixman libslirp
+brew install --cask blackhole-16ch     # carries audio from Reaper to the emulator
+```
+
+Restart the Mac if the BlackHole installer asks for it.
+
+**2. Build the app.** The first build also downloads and builds QEMU, which takes several minutes.
+
+```sh
+git clone --branch mac https://github.com/bkim/x32-emulator.git
+cd x32-emulator
+sh emulator/tools/build_mac_app.sh
+open emulator/build-app
+```
+
+Drag **X32 Emulator** from the folder that opens to Applications.
+
+**3. Get the firmware.** It is not included. Download the X32 or M32 firmware from [Behringer](https://www.behringer.com/en/support) or Midas and unzip it. This fork is tested with 4.13 and 4.15; you need the `.update` file.
+
+**4. Start the console.** Open X32 Emulator, click **Choose…** and pick the `.update` file. Set **Card inputs from** to **BlackHole 16ch** and press **Start**. Allow microphone access when macOS asks, because it counts BlackHole as a microphone. The console takes about 45 seconds to start, and its main fader starts all the way down.
+
+**5. Send Reaper's tracks to it.**
+
+- In Audio MIDI Setup, set BlackHole 16ch to 48,000 Hz. Leave the Mac's own sound output on your speakers or headphones.
+- In Reaper's audio device settings, choose BlackHole 16ch as the output device, but not as the input device, at 48000 Hz.
+- In each track's routing window, turn off the master send and add a hardware output: BlackHole channel 1 for the first track, 2 for the second, up to 16.
+
+**6. Route and mix.** On the console, open **Routing > Inputs** and set 1-8 to **Card 1-8** and 9-16 to **Card 9-16**. Press play in Reaper, raise the main fader, and you should hear the mix.
+
+**7. Optional: use M32-Edit or X32-Edit.** Install the editor from Midas or Behringer on the same Mac and connect it to the IP address `127.0.0.1`. If it asks which way to synchronize, take the settings from the console. You can do step 6 from there, and hide the emulator's own console window in the app.
+
+Quit the app to stop; it saves the console's settings first.
+
+More help: [full guide for Reaper and other DAWs, with troubleshooting](emulator/docs/daw_input_mac.md), and [settings, buffers and how it works](emulator/README.md#macos-run-script-multichannel-input-and-remote-editors).
+
+---
 
 ## Easy Start (For Everyone — No Terminal Needed!)
 

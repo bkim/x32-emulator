@@ -12,6 +12,7 @@ firmware_extract/
 --quiet/
 *.update
 *.img
+*.scn
 *.elf
 emulator/run/corefs_tree/
 emulator/run4/ram.bin

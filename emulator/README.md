@@ -42,8 +42,9 @@ sh qemu/build_qemu.sh
 sh tools/run_x32_mac.sh              # Ctrl-C to stop; --no-panel for no window
 ```
 
-If QEMU's configure step reports a missing Python module (`distlib`, `tomli`),
-install it for that Python or configure QEMU once with `--python=...`.
+On macOS `build_qemu.sh` puts the Python modules that QEMU's configure needs
+(`distlib`, `tomli`) in a private environment in `QEMU_DIR`; set `PYTHON` to use
+a Python of your own.
 
 The script keeps an SD card image in `run/sd_mac.img`, so console settings
 persist. The console itself saves only about every 100 seconds, and only if
@@ -53,10 +54,50 @@ QEMU directly can lose recent changes. The main fader starts at -oo after each
 boot while the console's Safe Main Levels preference is on. It boots as an M32; set `MODEL=X32` for an X32. Other settings are
 environment variables, listed at the top of the script.
 
+### Mac app
+
+For all the steps from nothing to a running mix, see the
+[quick start](../README.md#apple-silicon-mac-quick-start-with-reaper-and-m32-edit).
+
+`tools/build_mac_app.sh` builds **X32 Emulator.app**, which starts the emulator
+with a double click:
+
+```sh
+sh tools/build_mac_app.sh
+```
+
+It needs Apple's command line tools (`xcode-select --install`) and CMake, and for
+the patched QEMU also Ninja, pkg-config, GLib, pixman and libslirp; it prints the
+Homebrew command for whatever is missing. QEMU is downloaded and built the first
+time, which takes several minutes. The app ends up in `build-app/`; drag it to
+Applications.
+
+On first use, choose the firmware file. After that the app starts the console as
+soon as it opens. Stop, or quitting the app, saves the console's settings first.
+The firmware copy, an SD card image per firmware version and the logs are in
+`~/Library/Application Support/X32 Emulator`. **File > Import SD Card** copies
+in a card made by `run_x32_mac.sh`, such as `run/sd_mac.img`; use one made with
+the same firmware version.
+
+The app runs the same `run_x32_mac.sh`. Settings without a control in the
+window can be set with, for example:
+
+```sh
+defaults write org.x32emu.console Environment -dict CARD_BUFFER 1024 OUT_TAP main
+```
+
+The app is built for the kind of Mac it is built on, and it still needs Apple's
+command line tools there, because the engine compiles the console's DSP code.
+It is not signed with an Apple developer identity (`SIGN_ID` sets one), so
+macOS blocks a copy downloaded by someone else. Share the script instead. If you
+do pass the app on, note that it contains QEMU (GPLv2) and other open source
+libraries, whose licences then apply.
+
 ### 16-channel input from a DAW
 
-Install a loopback device such as BlackHole 16ch, set it to 48 kHz, send your
-DAW's tracks to it, then:
+**[Step-by-step guide for Reaper and other DAWs](docs/daw_input_mac.md).** In
+short: install BlackHole 16ch, set it to 48 kHz, send your DAW's tracks to it,
+then:
 
 ```sh
 CARD="BlackHole 16ch" sh tools/run_x32_mac.sh
@@ -299,6 +340,7 @@ src/launcher/ cross-platform home page launcher app (x32launcher)
 src/ldr/    SHARC LDR / SPI image loader
 src/model/  full-size X32 model profile (member roles, surface hw revision)
 src/panel/  native macOS Cocoa/VNC + UART2 surface UI (x32panel) & Win32 panel
+docs/       how-to guides
 tools/      launchers (`run_x32_console.sh`), regression suite, OSC/FPGA tools
 ```
 

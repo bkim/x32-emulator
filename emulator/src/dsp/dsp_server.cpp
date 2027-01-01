@@ -2,6 +2,7 @@
 #include "dsp/sharc_core.h"
 #include "dsp/serve_slices.h"
 #include "dsp/card_link.h"
+#include "dsp/stats_writer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,7 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1518,11 +1521,12 @@ struct CoSimState {
     AudioRing ring;
     bool use_ring = false;
 
-    void write_stats() {
+    std::unique_ptr<StatsWriter> stats_writer;
+
+    // Called on the audio thread, so it only prepares the text; StatsWriter does the file work.
+    void write_stats(bool final = false) {
         if (opts.stats_path.empty()) return;
-        const std::string tmp = opts.stats_path + ".tmp";
-        std::FILE* f = std::fopen(tmp.c_str(), "w");
-        if (!f) return;
+        if (!stats_writer) stats_writer = std::make_unique<StatsWriter>(opts.stats_path);
         float tgt_gain = 0.0f, cur_gain = 0.0f;
         if (booted[0]) {
             const std::uint32_t u0 = dsp[0].read_dm(0xC088E);
@@ -1557,7 +1561,8 @@ struct CoSimState {
                 }
             }
         }
-        std::fprintf(f,
+        char text[4096];
+        const int len = std::snprintf(text, sizeof(text),
                      "mix_words=%llu\n"
                      "fx_words=%llu\n"
                      "mix_booted=%d\n"
@@ -1640,12 +1645,10 @@ struct CoSimState {
                      static_cast<unsigned long long>(card_bridge_rx_frames),
                      static_cast<unsigned long long>(card_bridge_tx_frames),
                      static_cast<unsigned long long>(card_resets));
-        std::fclose(f);
-#ifdef _WIN32
-        ::MoveFileExA(tmp.c_str(), opts.stats_path.c_str(), MOVEFILE_REPLACE_EXISTING);
-#else
-        std::rename(tmp.c_str(), opts.stats_path.c_str());
-#endif
+        if (len < 0 || len >= int(sizeof(text))) return;
+        const std::string_view written(text, static_cast<std::size_t>(len));
+        if (final) stats_writer->finish(written);
+        else stats_writer->submit(written);
     }
 };
 
@@ -2746,7 +2749,7 @@ int run_dsp_server(const DspServerOptions& opts) {
     st.xlive_close();
     if (st.card_cli != kInvalidSock) close_sock(st.card_cli);
     if (st.card_srv != kInvalidSock) close_sock(st.card_srv);
-    st.write_stats();
+    st.write_stats(true);
     st.wav.close();
 #ifdef __APPLE__
     ca_in.stop();

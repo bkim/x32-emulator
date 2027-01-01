@@ -140,6 +140,8 @@ made on the console, such as the other fader of a linked pair.
 - The engine no longer keeps every word the DSPs send to the console. That list
   grew by about 0.6 GB an hour, and each time it had to move, the audio could
   drop out.
+- The statistics file (`STATS` / `--stats`) is written on a thread of its own,
+  so a slow disk cannot hold up the audio.
 - On macOS the threads that compute the audio (both DSPs and the card bridge)
   run at a fixed priority of 47 instead of the default 31, so that other work on
   the Mac is less likely to hold them up. `ps -M -p PID` shows it.
@@ -172,6 +174,7 @@ c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
 c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
   tools/test_jit_background.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
   src/ldr/*.cpp -o /tmp/t_jit && /tmp/t_jit
+c++ -std=c++20 -O2 -Isrc tools/test_stats_writer.cpp -o /tmp/t_stats && /tmp/t_stats
 ```
 
 With an emulator running as `CARD=tones` on a throwaway SD image (it changes

@@ -19,20 +19,19 @@
 # keeps the engine at real time.
 #
 # Build first (from emulator/):
-#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
-#   sh qemu/build_qemu.sh
-# BUILD selects another build directory. Put the firmware update file in
-# firmware/ at the top of the repository, or set FIRMWARE.
+#   sh tools/build_mac.sh
+# BUILD selects another build directory. Put the firmware .update file in
+# firmware/ at the top of the repository, or set FIRMWARE. Use a separate SD for
+# each firmware version: the card holds files of the version that made it.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-BUILD=${BUILD:-"$ROOT/build"}
+BUILD=${BUILD:-"$ROOT/build-mac"}
 case $BUILD in /*) ;; *) BUILD="$ROOT/$BUILD" ;; esac
 EMU=${EMU:-"$BUILD/x32emu"}
 case $EMU in /*) ;; *) EMU="$ROOT/$EMU" ;; esac
-QEMU=${QEMU:-"$HOME/qemu/build/qemu-system-arm"}
+QEMU=${QEMU:-"${QEMU_DIR:-$HOME/qemu}/build/qemu-system-arm"}
 SD=${SD:-"$ROOT/run/sd_mac.img"}
-FIRMWARE=${FIRMWARE:-"$ROOT/../firmware/X32_Firmware_4.13.update"}
 AUDIO_OUT=${AUDIO_OUT:-coreaudio}
 AUDIO_IN=${AUDIO_IN:-none}
 VNC_DISP=${VNC_DISP:-10}
@@ -60,9 +59,19 @@ esac
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[ -x "$EMU" ] || die "$EMU not found. Build it: cmake -S . -B build && cmake --build build"
-[ -x "$QEMU" ] || die "$QEMU not found. Build it first: sh qemu/build_qemu.sh"
-[ -f "$FIRMWARE" ] || die "firmware not found: $FIRMWARE (set FIRMWARE=/path/to/file.update)"
+[ -x "$EMU" ] || die "$EMU not found. Build it: sh tools/build_mac.sh"
+[ -x "$QEMU" ] || die "$QEMU not found. Build it: sh tools/build_mac.sh"
+if [ -z "${FIRMWARE:-}" ]; then
+    FW_DIR=$(cd -- "$ROOT/.." && pwd)/firmware
+    FIRMWARE="$FW_DIR/X32_Firmware_4.13.update"
+    if [ ! -f "$FIRMWARE" ]; then  # any other name will do if there is only one
+        set -- "$FW_DIR"/*.update
+        [ -f "$1" ] || die "no firmware: put the .update file in $FW_DIR or set FIRMWARE=/path/to/file.update"
+        [ $# -eq 1 ] || die "several .update files in $FW_DIR: choose one with FIRMWARE=/path/to/file.update"
+        FIRMWARE=$1
+    fi
+fi
+[ -f "$FIRMWARE" ] || die "firmware not found: $FIRMWARE"
 for port in "$VNC_PORT" "$MON_PORT"; do
     if nc -z 127.0.0.1 "$port" 2>/dev/null; then
         die "port $port is in use (is the emulator already running?)"

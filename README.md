@@ -11,7 +11,7 @@ Full-system hardware emulator for the Behringer X32 / Midas M32 digital mixing c
 
 ## Apple Silicon Mac: Quick Start with Reaper and M32-Edit
 
-Play a multitrack recording through the emulated console and mix it, with no hardware. You build the app once with a script and then start it with a double click. You need to paste a few commands into Terminal.
+Play a multitrack recording through the emulated console and mix it, with no hardware. You build the app once with a script and then start it with a double click. You need to paste a few commands into Terminal. If you would rather not use an app, see [Without the app](#without-the-app-start-it-from-terminal).
 
 **1. Install the tools.** If you don't have [Homebrew](https://brew.sh), install it first. Then:
 
@@ -49,6 +49,36 @@ Drag **X32 Emulator** from the folder that opens to Applications.
 **7. Optional: use M32-Edit or X32-Edit.** Install the editor from Midas or Behringer on the same Mac and connect it to the IP address `127.0.0.1`. If it asks which way to synchronize, take the settings from the console. You can do step 6 from there, and hide the emulator's own console window in the app.
 
 Quit the app to stop; it saves the console's settings first.
+
+### Without the app: start it from Terminal
+
+Do step 1 above, then build the emulator without the app:
+
+```sh
+git clone --branch mac https://github.com/bkim/x32-emulator.git
+cd x32-emulator
+sh emulator/tools/build_mac.sh
+mkdir -p firmware     # put the .update file in this folder
+```
+
+Start the console with BlackHole as its input:
+
+```sh
+CARD="BlackHole 16ch" sh emulator/tools/run_x32_mac.sh
+```
+
+macOS asks for microphone access for Terminal instead of the app. Steps 5 to 7 are the same. Press Ctrl-C in that window to stop; the script saves the console's settings first, so wait for "Stopped".
+
+Some variations:
+
+```sh
+sh emulator/tools/run_x32_mac.sh                                        # no card input
+CARD="BlackHole 16ch" sh emulator/tools/run_x32_mac.sh --no-panel       # no console window, for M32-Edit
+FIRMWARE=~/Downloads/my.update SD=emulator/run/my.img sh emulator/tools/run_x32_mac.sh   # another firmware version
+MODEL=X32 sh emulator/tools/run_x32_mac.sh                              # X32 instead of M32
+```
+
+The SD card image, which holds the console's settings, is `emulator/run/sd_mac.img`. The app keeps its own, so the two do not share settings. They cannot run at the same time.
 
 More help: [full guide for Reaper and other DAWs, with troubleshooting](emulator/docs/daw_input_mac.md), and [settings, buffers and how it works](emulator/README.md#macos-run-script-multichannel-input-and-remote-editors).
 

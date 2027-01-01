@@ -36,9 +36,7 @@ From `emulator/`, with the firmware update file in `firmware/` at the top of the
 repository (that folder is git-ignored):
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target x32emu x32panel
-sh qemu/build_qemu.sh
+sh tools/build_mac.sh                # the emulator, and QEMU the first time
 sh tools/run_x32_mac.sh              # Ctrl-C to stop; --no-panel for no window
 ```
 
@@ -209,11 +207,11 @@ c++ -std=c++17 tools/test_serve_slices.cpp -o /tmp/t_slices && /tmp/t_slices
 c++ -std=c++17 -Itools tools/test_card_bridge.cpp -o /tmp/t_ring && /tmp/t_ring
 c++ -std=c++17 -O2 tools/card_bridge_mac.cpp -framework CoreAudio -framework CoreFoundation -o /tmp/card_bridge
 python3 tools/test_card_bridge.py /tmp/card_bridge
-# after a build in build/, which generates a header these two need
-c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
+# after tools/build_mac.sh, which generates a header these two need
+c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild-mac/generated \
   tools/test_fp_rounding.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
   src/ldr/*.cpp -o /tmp/t_fp && /tmp/t_fp
-c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild/generated \
+c++ -std=c++20 -O2 -fno-math-errno -fno-trapping-math -Isrc -Ibuild-mac/generated \
   tools/test_jit_background.cpp src/dsp/sharc_core.cpp src/dsp/sharc_jit.cpp \
   src/ldr/*.cpp -o /tmp/t_jit && /tmp/t_jit
 c++ -std=c++20 -O2 -Isrc tools/test_stats_writer.cpp -o /tmp/t_stats && /tmp/t_stats
